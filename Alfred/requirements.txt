@@ -8,6 +8,6 @@ silero
 omegaconf
 ddgs
 fastapi
-uvicorn
+uvicorn[standard]
 mss
 Pillow

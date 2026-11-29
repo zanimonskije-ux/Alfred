@@ -24,7 +24,7 @@ def get_screenshot_base64():
     return base64.b64encode(buffered.getvalue()).decode('utf-8')
 
 def run(query):
-    trigger_words = ["экран", "посмотри", "видишь", "что открыто", "ошибка на"]
+    trigger_words = ["на экране", "посмотри на экран", "что у меня открыто", "что открыто", "видишь ли", "что ты видишь", "ошибка на экране"]
     if not any(word in query.lower() for word in trigger_words):
         return None
 

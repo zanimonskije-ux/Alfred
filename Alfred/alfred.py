@@ -62,6 +62,9 @@ async def serve_three():
 @app.websocket("/ws")
 async def ws_live(websocket: WebSocket):
     await websocket.accept()
+    if hud_bridge is None:
+        await websocket.close()
+        return
     try:
         while True:
             try:
@@ -310,8 +313,9 @@ def ask_agent(prompt, history):
     try:
         res = requests.post(
             'http://localhost:11434/api/chat',
-            json={'model': MODEL, 'messages': messages, 'format': 'json', 'stream': False, 'options': {'temperature': 0.3}},
-            timeout=50
+            json={'model': MODEL, 'messages': messages, 'format': 'json', 'stream': False,
+                  'keep_alive': '30m', 'options': {'temperature': 0.3}},
+            timeout=120
         )
         raw_content = res.json().get('message', {}).get('content', '{}')
         parsed = json.loads(raw_content)

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.bak
+*.patch
+reply.mp3
+alfred_memory.json
