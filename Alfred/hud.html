@@ -1,0 +1,63 @@
+﻿<!DOCTYPE html><html lang="ru"><head><meta charset="UTF-8"><title>ALFRED 3D</title>
+<script src="/three.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;font-family:Consolas,monospace}
+body{background:#030712;color:#e0f7ff;overflow:hidden;height:100vh}
+canvas#matrix,canvas#three-canvas{position:fixed;inset:0}
+canvas#matrix{z-index:0;opacity:0.25}canvas#three-canvas{z-index:1}
+.hud{position:fixed;inset:0;z-index:2;pointer-events:none;display:flex;flex-direction:column;justify-content:space-between;padding:24px}
+.top,.mid{display:flex;justify-content:space-between;align-items:center}
+.title{border-left:3px solid #00e5ff;padding-left:14px}
+.title h1{font-size:20px;letter-spacing:4px;color:#00e5ff}
+.badge{margin-top:6px;font-size:13px;padding:4px 10px;border:1px solid #00ff88;color:#00ff88;display:inline-block;border-radius:4px}
+.radar{background:rgba(6,15,30,0.7);border:1px solid rgba(0,229,255,0.3);border-radius:12px;padding:10px;text-align:center}
+.stats{font-size:11px;color:#7dd3fc;margin-top:4px}
+.mods,.menu{display:flex;flex-direction:column;gap:10px}
+.mod{width:44px;height:44px;border-radius:50%;border:1px solid rgba(0,229,255,0.3);display:flex;align-items:center;justify-content:center;font-size:19px;opacity:0.4;transition:0.3s}
+.mod.active{opacity:1;transform:scale(1.18);border-color:#00e5ff;box-shadow:0 0 18px #00e5ff}
+.menu{pointer-events:auto}.btn{background:rgba(0,229,255,0.1);border:1px solid rgba(0,229,255,0.4);color:#bae6fd;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:12px}
+.btn:hover{background:rgba(0,229,255,0.28);color:#fff}
+.bot{display:flex;flex-direction:column;align-items:center;gap:8px}
+.term{width:min(800px,92vw);min-height:80px;background:rgba(4,12,24,0.85);border:1px solid rgba(0,229,255,0.45);border-radius:10px;padding:14px 18px;transition:0.25s}
+.term.tp{opacity:0.15;transform:scale(0.97)}
+.cur{display:inline-block;width:8px;height:15px;background:#00e5ff;margin-left:4px;animation:bl 0.8s infinite}
+@keyframes bl{50%{opacity:0}} @keyframes fl{50%{opacity:0.3}} .err{animation:fl 0.25s infinite}
+</style></head><body>
+<canvas id="matrix"></canvas><canvas id="three-canvas"></canvas>
+<div class="hud" id="root">
+<div class="top"><div class="title"><h1>ALFRED // MK-VII</h1><div class="badge" id="badge">● ГОТОВ (IDLE)</div></div>
+<div class="radar"><canvas id="rad" width="120" height="120"></canvas><div class="stats" id="st">GPU 10% | RAM 45% | CPU 12%</div></div></div>
+<div class="mid"><div class="mods"><div class="mod active" id="mod-mic">🔊</div><div class="mod" id="mod-brain">🧠</div><div class="mod" id="mod-search">🔍</div><div class="mod" id="mod-shell">⚡</div><div class="mod" id="mod-memory">💾</div></div>
+<div class="menu"><button class="btn" onclick="micOn()">🎙️ СПЕКТР МИКРОФОНА</button><button class="btn" onclick="tm('thinking','brain','Нейросеть обрабатывает запрос...')">🧠 ТЕСТ: ДУМАЕТ</button><button class="btn" onclick="tm('speaking','mic','Вспышка ответа! Голосовой синтез активен.')">🔊 ТЕСТ: ОТВЕТ</button><button class="btn" onclick="tm('error','shell','ОШИБКА КОНТУРА!')">⚠️ ТЕСТ: ОШИБКА</button></div></div>
+<div class="bot"><canvas id="sp" width="320" height="36"></canvas><div class="term" id="tb"><span id="txt"></span><span class="cur"></span></div></div></div>
+<script>
+const mc=document.getElementById('matrix'),mx=mc.getContext('2d');mc.width=innerWidth;mc.height=innerHeight;
+const dr=Array(Math.floor(innerWidth/24)).fill(1);let logs=['CORE_OK','OLLAMA','GTX1650Ti','NEURAL','VOICE','MEM'],st='idle',pls=1,hw={cpu:12,ram:45,gpu:10};
+setInterval(()=>{mx.fillStyle='rgba(3,7,18,0.15)';mx.fillRect(0,0,mc.width,mc.height);mx.fillStyle=st==='thinking'?'#fbbf24':(st==='error'?'#ff2a55':'#00e5ff');mx.font='12px Consolas';for(let i=0;i<dr.length;i++){mx.fillText(logs[(i+dr[i])%logs.length],i*24,dr[i]*18);if(dr[i]*18>mc.height&&Math.random()>0.97)dr[i]=0;dr[i]++}},60);
+const sc=new THREE.Scene(),cam=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,0.1,100);cam.position.z=6;
+const rn=new THREE.WebGLRenderer({canvas:document.getElementById('three-canvas'),alpha:true,antialias:true});rn.setSize(innerWidth,innerHeight);
+const grp=new THREE.Group();sc.add(grp);
+const N=800,pg=new THREE.BufferGeometry(),pp=new Float32Array(N*3),bp=new Float32Array(N*3);
+for(let i=0;i<N;i++){const ph=Math.acos(-1+(2*i)/N),th=Math.sqrt(N*Math.PI)*ph,r=1.8;pp[i*3]=bp[i*3]=r*Math.cos(th)*Math.sin(ph);pp[i*3+1]=bp[i*3+1]=r*Math.sin(th)*Math.sin(ph);pp[i*3+2]=bp[i*3+2]=r*Math.cos(ph)}
+pg.setAttribute('position',new THREE.BufferAttribute(pp,3));
+const pm=new THREE.PointsMaterial({color:0x00ff88,size:0.05});grp.add(new THREE.Points(pg,pm));
+const nd=[],lp=[];for(let i=0;i<36;i++){const v=new THREE.Vector3((Math.random()-0.5)*2.3,(Math.random()-0.5)*2.3,(Math.random()-0.5)*2.3);if(v.length()>1.4)v.setLength(1.4);nd.push(v)}
+for(let i=0;i<36;i++)for(let j=i+1;j<36;j++)if(nd[i].distanceTo(nd[j])<0.95)lp.push(nd[i],nd[j]);
+grp.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(lp),new THREE.LineBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.5})));
+const orb=[2.3,2.65,3.0].map((r,k)=>{const m=new THREE.Mesh(new THREE.RingGeometry(r,r+0.03,80),new THREE.MeshBasicMaterial({color:0x00e5ff,side:THREE.DoubleSide,transparent:true,opacity:0.5}));m.rotation.x=1.1+k*0.4;grp.add(m);return m});
+let fl=0,t=0;const cols={idle:0x00ff88,listening:0xb84dff,thinking:0xffaa00,speaking:0x00e5ff,error:0xff2a55};
+function anim(){requestAnimationFrame(anim);t+=0.016*pls;grp.rotation.y+=0.006*pls;orb.forEach((o,k)=>{o.rotation.z+=(k%2?1:-1)*0.015*pls});if(fl>0)fl=Math.max(0,fl-0.035);const ex=1+Math.sin(t*2)*0.04+fl*0.35,a=pg.attributes.position.array;for(let i=0;i<N;i++){const w=st==='speaking'?(1+Math.sin(t*8+i*0.1)*0.07):1;a[i*3]=bp[i*3]*ex*w;a[i*3+1]=bp[i*3+1]*ex*w;a[i*3+2]=bp[i*3+2]*ex*w}pg.attributes.position.needsUpdate=true;pm.size=0.05+fl*0.08;rn.render(sc,cam)}anim();
+const rx=document.getElementById('rad').getContext('2d');let ra=0;
+setInterval(()=>{ra+=0.07;rx.clearRect(0,0,120,120);[{r:50,v:hw.gpu,c:'#00e5ff'},{r:36,v:hw.ram,c:'#b84dff'},{r:22,v:hw.cpu,c:'#00ff88'}].forEach(l=>{rx.beginPath();rx.arc(60,60,l.r,0,6.28);rx.strokeStyle='rgba(255,255,255,0.1)';rx.lineWidth=4;rx.stroke();rx.beginPath();rx.arc(60,60,l.r,-1.57,-1.57+6.28*(l.v/100));rx.strokeStyle=l.c;rx.lineWidth=4;rx.stroke()});rx.beginPath();rx.moveTo(60,60);rx.lineTo(60+Math.cos(ra)*52,60+Math.sin(ra)*52);rx.strokeStyle='rgba(0,229,255,0.6)';rx.stroke()},45);
+const sx=document.getElementById('sp').getContext('2d');let an=null,fd=null;
+async function micOn(){try{const s=await navigator.mediaDevices.getUserMedia({audio:true});const c=new AudioContext(),sr=c.createMediaStreamSource(s);an=c.createAnalyser();an.fftSize=64;sr.connect(an);fd=new Uint8Array(an.frequencyBinCount)}catch(e){}}
+setInterval(()=>{sx.clearRect(0,0,320,36);if(an&&fd)an.getByteFrequencyData(fd);for(let i=0;i<26;i++){let h=4;if(an&&fd&&st==='listening')h=Math.max(4,(fd[i]/255)*34);else if(st==='speaking')h=6+Math.abs(Math.sin(Date.now()*0.015+i*0.5))*26;sx.fillStyle=st==='listening'?'#b84dff':'#00e5ff';sx.fillRect(i*12+4,36-h,7,h)}},45);
+let lt='',tt=null;function showTxt(x){if(!x||x===lt)return;lt=x;clearnterval(tt);clearnterval(tt);clearInterval(tt);const b=document.getElementById('tb'),el=document.getElementById('txt');b.classList.add('tp');clearInterval(tt);setTimeout(()=>{b.classList.remove('tp');el.textContent='';let k=0;tt=setInterval(()=>{el.textContent+=x[k++]||'';if(k>=x.length)clearInterval(tt)},18)},180)}
+const lbl={idle:['● ГОТОВ','#00ff88'],listening:['● СЛУШАЮ','#b84dff'],thinking:['● ДУМАЮ','#ffaa00'],speaking:['● ГОВОРЮ','#00e5ff'],error:['▲ ОШИБКА','#ff2a55']};
+function ap(d){if(d.state&&d.state!==st){if(d.state==='speaking')fl=1;st=d.state;const hx=cols[st]||0x00ff88;pm.color.setHex(hx);orb.forEach(o=>o.material.color.setHex(hx));const pr=lbl[st]||lbl.idle,bg=document.getElementById('badge');bg.textContent=pr[0];bg.style.color=pr[1];bg.style.borderColor=pr[1];document.getElementById('root').classList.toggle('err',st==='error')}if(d.pulse)pls=d.pulse;if(d.active_module){document.querySelectorAll('.mod').forEach(e=>e.classList.remove('active'));const m=document.getElementById('mod-'+d.active_module);if(m)m.classList.add('active')}if(typeof d.cpu==='number'){hw=d;document.getElementById('st').textContent='GPU '+d.gpu+'% | RAM '+d.ram+'% | CPU '+d.cpu+'%'}if(d.log)logs.push(d.log.slice(0,14));if(d.text)showTxt(d.text)}
+function tm(s,m,t){ap({state:s,active_module:m,text:t,log:'TEST_'+s,pulse:s==='thinking'?2.5:1.3})}
+function wsGo(){const w=new WebSocket('ws://'+location.host+'/ws');w.onmessage=e=>{try{ap(JSON.parse(e.data))}catch(_){}};w.onclose=()=>setTimeout(wsGo,1500)}wsGo();
+showTxt('3D-ядро JARVIS загружено на GTX 1650 Ti. Ожидаю команду, сэр.');
+</script></body></html>
+
+
