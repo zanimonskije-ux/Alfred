@@ -1,5 +1,4 @@
 import mss
-import mss.tools
 import base64
 import requests
 from io import BytesIO
@@ -14,11 +13,12 @@ def get_screenshot_base64():
             monitor = sct.monitors[1]
             sct_img = sct.grab(monitor)
             img = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-    except:
+    except Exception:
         # Резервный метод
         img = ImageGrab.grab()
 
-    img = img.resize((1024, 1024))
+    img = img.convert('RGB')
+    img.thumbnail((1024, 1024))  # сохраняем пропорции, а не растягиваем в квадрат
     buffered = BytesIO()
     img.save(buffered, format="JPEG")
     return base64.b64encode(buffered.getvalue()).decode('utf-8')
@@ -37,16 +37,18 @@ def run(query):
             "prompt": "Describe what is shown on this computer screen in 2 short sentences.",
             "images": [img_b64],
             "stream": False
-        })
-        desc_en = res1.json().get("response", "")
+        }, timeout=120)
+        desc_en = res1.json().get("response", "").strip()
+        if not desc_en:
+            return "Не удалось разобрать изображение: модель moondream ничего не вернула."
 
         # Шаг 2: Перевод на русский (qwen2.5-coder)
         res2 = requests.post(GENERATE_URL, json={
-            "model": "qwen2.5-coder:7b",
+            "model": "qwen2.5:7b",
             "prompt": f"Переведи на живой русский язык 1-2 предложениями: {desc_en}",
             "system": "Ты — помощник Альфред. Переводи кратко, без вступлений.",
             "stream": False
-        })
+        }, timeout=120)
         return res2.json().get("response", "Не удалось разобрать изображение.")
 
     except Exception as e:

@@ -1,15 +1,19 @@
 import warnings
 import asyncio
 warnings.filterwarnings('ignore')
-import os, io, re, json, time, datetime, subprocess, importlib.util, glob
+import os, io, re, json, time, datetime, subprocess, importlib.util
 import numpy as np, torch, requests, sounddevice as sd
 from scipy.io.wavfile import write
 import speech_recognition as sr
 from silero import silero_tts
 from ddgs import DDGS
 from fastapi import FastAPI, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse
 from threading import Thread
+
+# Всегда работаем из папки со скриптом, иначе hud.html, skills/ и память не находятся
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(BASE_DIR)
 
 app = FastAPI()
 
@@ -61,7 +65,7 @@ async def ws_live(websocket: WebSocket):
     try:
         while True:
             try:
-                c, r, g = hud_bridge.get_hw_stats()
+                c, r, g = await asyncio.to_thread(hud_bridge.get_hw_stats)
                 hud_bridge.state_data.update({'cpu': c, 'ram': r, 'gpu': g})
             except Exception:
                 pass
@@ -69,18 +73,6 @@ async def ws_live(websocket: WebSocket):
             await asyncio.sleep(0.15)
     except Exception:
         pass
-
-@app.websocket("/ws_old")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    while True:
-        data = await websocket.receive_text()
-        pc_info = get_pc_context()
-        await websocket.send_text(json.dumps({
-            "memory": pc_info.split('\n')[1].split(': ')[1],
-            "skills": pc_info.split('\n')[2].split(': ')[1],
-            "desktop": pc_info.split('\n')[3].split(': ')[1]
-        }))
 
 def load_memory():
     if os.path.exists(MEMORY_FILE):
@@ -123,7 +115,7 @@ def save_new_skill(skill_data):
 
 def run_custom_skills(query):
     results = []
-    for fname in os.listdir(SKILLS_DIR):
+    for fname in sorted(os.listdir(SKILLS_DIR)):
         if fname.endswith('.py'):
             fpath = os.path.join(SKILLS_DIR, fname)
             try:
@@ -136,12 +128,15 @@ def run_custom_skills(query):
                     out = mod.run(query)
                     if out:
                         results.append(f'[Навык {fname[:-3]}]: {out}')
-            except Exception as e:
-                print(f'⚠ Удаляю битый навык {fname}: {e}')
+            except SyntaxError as e:
+                print(f'⚠ Удаляю навык с синтаксической ошибкой {fname}: {e}')
                 try:
                     os.remove(fpath)
                 except Exception:
                     pass
+            except Exception as e:
+                # рантайм-ошибка (нет библиотеки, нет сети) — файл НЕ удаляем
+                print(f'⚠ Навык {fname} дал ошибку: {e}')
     return '\n'.join(results)
 
 def latin_to_cyrillic(text):
@@ -204,14 +199,17 @@ def get_pc_context():
 def run_powershell(cmd):
     if not cmd or not cmd.strip():
         return ''
-    if 'steam' in cmd.lower():
-        cmd = 'Start-Process "steam://open/main"'
-    if 'Google Chrome.lnk' in cmd or 'браузер' in cmd.lower():
-        cmd = 'Start-Process "https://ya.ru"'
-    if r'\Desktop\\' in cmd and 'Start-Process' in cmd:
-        m = re.search(r'Desktop\\([^"]+)', cmd)
+    # модель может прислать двойные слэши — приводим к одиночным
+    cmd = re.sub(r'\\{2,}', r'\\', cmd)
+    if 'Start-Process' in cmd:
+        if 'steam' in cmd.lower() and 'steam://' not in cmd.lower():
+            cmd = 'Start-Process "steam://open/main"'
+        elif 'Google Chrome.lnk' in cmd:
+            cmd = 'Start-Process "https://ya.ru"'
+        m = re.search(r'Desktop\\([^"]+)"', cmd)
         if m and not os.path.exists(os.path.join(os.path.expanduser('~'), 'Desktop', m.group(1))):
-            cmd = cmd.replace(r'$env:USERPROFILE\Desktop', r'C:\Users\Public\Desktop')
+            pub = os.path.join(os.environ.get('PUBLIC', r'C:\Users\Public'), 'Desktop')
+            cmd = cmd.replace(r'$env:USERPROFILE\Desktop', pub)
 
     print(f'⚙ Выполняю: {cmd}')
     try:
@@ -244,7 +242,7 @@ def search_web(query):
 
     if any(w in q for w in ['курс', 'доллар', 'евро', 'юан', 'валют']):
         try:
-            d = requests.get('https://cbr-xml-daily.ru', timeout=8).json()['Valute']
+            d = requests.get('https://www.cbr-xml-daily.ru/daily_json.js', timeout=8).json()['Valute']
             return f'Официальный курс ЦБ РФ: доллар — {d["USD"]["Value"]:.2f} руб., евро — {d["EUR"]["Value"]:.2f} руб.'
         except Exception:
             pass
@@ -259,7 +257,7 @@ def search_web(query):
 
     if any(w in q for w in ['новост', 'произошло', 'событи', 'в мире', 'в стране']):
         try:
-            xml = requests.get('https://lenta.ru', timeout=8).text
+            xml = requests.get('https://lenta.ru/rss/news', timeout=8).text
             titles = re.findall(r'<title><!\[CDATA\[(.*?)\]\]></title>', xml) or re.findall(r'<title>(.*?)</title>', xml)[1:5]
             if titles:
                 return 'Свежие реальные новости Ленты.ру:\n' + '\n'.join([f'- {t}' for t in titles[:4]])
@@ -318,10 +316,10 @@ def ask_agent(prompt, history):
         raw_content = res.json().get('message', {}).get('content', '{}')
         parsed = json.loads(raw_content)
     
-        ps_cmd = parsed.get('ps_command', '').strip()
-        new_mem = parsed.get('new_memory', '').strip()
-        new_skill = parsed.get('new_skill', {})
-        reply = parsed.get('reply', 'Выполнено, сэр.').replace('*', '').replace('#', '').strip()
+        ps_cmd = str(parsed.get('ps_command') or '').strip()
+        new_mem = str(parsed.get('new_memory') or '').strip()
+        new_skill = parsed.get('new_skill') or {}
+        reply = str(parsed.get('reply') or 'Выполнено, сэр.').replace('*', '').replace('#', '').strip()
 
         if new_mem:
             save_memory(new_mem)
@@ -330,14 +328,13 @@ def ask_agent(prompt, history):
             save_new_skill(new_skill)
 
         if ps_cmd:
-            cmd_out = run_powershell(ps_cmd)
-            if 'Ошибка' in cmd_out:
+            cmd_out = run_powershell(ps_cmd) or ''
+            if cmd_out.startswith('Ошибка'):
                 reply = 'Прошу прощения, сэр, при выполнении системной команды возникла небольшая заминка.'
 
-        if len(history) > 20:
-            history = history[-20:]
-    
-        history.extend([{'role': 'user', 'content': user_payload}, {'role': 'assistant', 'content': raw_content}])
+        # в историю кладём только сам запрос (без контекста ПК), чтобы она не раздувалась
+        history.extend([{'role': 'user', 'content': clean_q or prompt}, {'role': 'assistant', 'content': raw_content}])
+        del history[:-20]  # in-place: прежнее присваивание history = ... не влияло на список вызывающего
         return reply
     except Exception as e:
         print(f'[Детали ошибки агента: {e}]')
@@ -398,18 +395,19 @@ try:
     import hud_bridge
     hud_bridge.hook_alfred(globals())
 except ImportError:
+    hud_bridge = None
     print('⚠ hud_bridge не найден, работаю без визуальной панели')
 
 def main():
     history = []
+    fastapi_thread = Thread(target=run_fastapi_server, daemon=True)
+    fastapi_thread.start()
+
     speak('Системы самообучения и управления компьютером активированы, сэр.')
 
     mem = load_memory()
     if any('новост' in m.lower() and ('запуск' in m.lower() or 'старт' in m.lower()) for m in mem):
         speak(ask_agent('расскажи свежие главные новости на сегодня согласно моей просьбе при запуске', history))
-
-    fastapi_thread = Thread(target=run_fastapi_server, daemon=True)
-    fastapi_thread.start()
 
     active_until = 0
 
@@ -429,7 +427,7 @@ def main():
             else:
                 command = text.strip(' ,.!?')
 
-            if any(w in command for w in ['выключись', 'отбой', 'спать', 'до свидания']):
+            if any(w in command for w in ['выключись', 'отбой', 'иди спать', 'до свидания']):
                 speak('Перехожу в спящий режим. До встречи, сэр.')
                 break
             if command in ['спасибо', 'свободен', 'всё', 'хватит', 'на этом всё', 'спасибо альфред']:
@@ -441,25 +439,6 @@ def main():
                 active_until = time.time() + 25
                 continue
 
-            skill_done = False
-            for sp in sorted(glob.glob(os.path.join(SKILLS_DIR, '*.py'))):
-                try:
-                    spec = importlib.util.spec_from_file_location("sk", sp)
-                    mod = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(mod)
-                    if hasattr(mod, "run"):
-                        res = mod.run(command)
-                        if res:
-                            speak(res)
-                            active_until = time.time() + 25
-                            skill_done = True
-                            break
-                except Exception as se:
-                    print(f"[Skill err]: {se}")
-        
-            if skill_done:
-                continue
-        
             speak(ask_agent(command, history))
             active_until = time.time() + 25
         

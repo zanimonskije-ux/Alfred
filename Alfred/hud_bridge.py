@@ -1,4 +1,4 @@
-﻿import asyncio, ctypes, json, subprocess, time, functools
+import asyncio, ctypes, json, subprocess, time, functools
 
 state_data = {
     'state': 'idle',
@@ -49,9 +49,9 @@ def get_hw_stats():
             out = subprocess.check_output(
                 ['nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'],
                 timeout=1,
-                creationflags=0x08000000
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
             )
-            _lg = int(out.decode().strip().splitlines())
+            _lg = int(out.decode().strip().splitlines()[0])
         except Exception:
             pass
 
@@ -84,7 +84,7 @@ def hook_alfred(ns):
             def mk(f, s, m, l, p, nm):
                 @functools.wraps(f)
                 def wr(*a, **kw):
-                    tx = a if (nm == 'speak' and a) else None
+                    tx = (a[0] if a else kw.get('text')) if nm == 'speak' else None
                     set_status(s, m, tx, l, p)
                     try:
                         r = f(*a, **kw)

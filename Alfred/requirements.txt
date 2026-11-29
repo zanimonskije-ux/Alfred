@@ -1,0 +1,13 @@
+numpy
+torch
+requests
+sounddevice
+scipy
+SpeechRecognition
+silero
+omegaconf
+ddgs
+fastapi
+uvicorn
+mss
+Pillow
