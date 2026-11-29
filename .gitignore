@@ -4,3 +4,4 @@ __pycache__/
 *.patch
 reply.mp3
 alfred_memory.json
+node_modules/

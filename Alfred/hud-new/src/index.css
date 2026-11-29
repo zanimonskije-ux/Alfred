@@ -1,0 +1,281 @@
+@import "tailwindcss";
+
+@property --c {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #00ff88;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: #030712;
+}
+
+body {
+  font-family: "JetBrains Mono", Consolas, "SF Mono", monospace;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hud-root {
+  --c: #00ff88;
+  transition: --c 0.7s ease;
+  font-family: "JetBrains Mono", Consolas, monospace;
+}
+
+/* ───────── Панель с уголками ───────── */
+.panel {
+  position: relative;
+  background: linear-gradient(160deg, rgba(6, 18, 36, 0.78), rgba(3, 9, 20, 0.7));
+  border: 1px solid color-mix(in srgb, var(--c) 28%, transparent);
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+  box-shadow:
+    0 0 28px color-mix(in srgb, var(--c) 10%, transparent),
+    inset 0 0 24px color-mix(in srgb, var(--c) 5%, transparent);
+  pointer-events: auto;
+}
+.panel::before,
+.panel::after {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--c);
+  opacity: 0.9;
+  pointer-events: none;
+}
+.panel::before {
+  top: -1px;
+  left: -1px;
+  border-right: 0;
+  border-bottom: 0;
+  border-top-left-radius: 10px;
+}
+.panel::after {
+  bottom: -1px;
+  right: -1px;
+  border-left: 0;
+  border-top: 0;
+  border-bottom-right-radius: 10px;
+}
+
+.title-bar {
+  border-left: 3px solid var(--c);
+  padding-left: 14px;
+  box-shadow: -8px 0 18px -10px var(--c);
+}
+.badge {
+  display: inline-block;
+  font-size: 12px;
+  letter-spacing: 0.15em;
+  padding: 4px 10px;
+  border: 1px solid var(--c);
+  color: var(--c);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--c) 10%, transparent);
+  text-shadow: 0 0 8px var(--c);
+}
+.state-word {
+  text-shadow: 0 0 18px var(--c);
+}
+
+/* ───────── Кнопки и чипы ───────── */
+.hud-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: rgba(0, 229, 255, 0.08);
+  border: 1px solid rgba(0, 229, 255, 0.4);
+  color: #bae6fd;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  cursor: pointer;
+  transition: all 0.2s;
+  pointer-events: auto;
+  backdrop-filter: blur(6px);
+}
+.hud-btn:hover {
+  background: rgba(0, 229, 255, 0.25);
+  color: #fff;
+  box-shadow: 0 0 16px rgba(0, 229, 255, 0.35);
+  transform: translateX(-3px);
+}
+.chip {
+  font-size: 11px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--c) 35%, transparent);
+  color: #bae6fd;
+  background: rgba(255, 255, 255, 0.03);
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.chip:hover {
+  background: color-mix(in srgb, var(--c) 22%, transparent);
+  color: #fff;
+}
+
+/* ───────── Модули ───────── */
+.mod-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #7dd3fc;
+  border: 1px solid rgba(125, 211, 252, 0.25);
+  background: rgba(3, 9, 20, 0.6);
+  opacity: 0.45;
+  transition: all 0.35s;
+  backdrop-filter: blur(6px);
+}
+.mod-on {
+  opacity: 1;
+  color: var(--c);
+  border-color: var(--c);
+  transform: scale(1.18);
+  box-shadow:
+    0 0 20px var(--c),
+    inset 0 0 12px color-mix(in srgb, var(--c) 40%, transparent);
+  animation: modpulse 1.4s ease-in-out infinite;
+}
+@keyframes modpulse {
+  50% {
+    box-shadow:
+      0 0 32px var(--c),
+      inset 0 0 18px color-mix(in srgb, var(--c) 55%, transparent);
+  }
+}
+
+/* ───────── Мелочи ───────── */
+.cursor {
+  display: inline-block;
+  width: 8px;
+  height: 16px;
+  margin-left: 4px;
+  vertical-align: text-bottom;
+  background: var(--c);
+  box-shadow: 0 0 10px var(--c);
+  animation: blink 0.9s steps(1) infinite;
+}
+.blink {
+  animation: blink 1.2s ease-in-out infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0.15;
+  }
+}
+.log-in {
+  animation: login 0.4s ease-out;
+}
+@keyframes login {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+}
+.spin-slow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: spin 60s linear infinite;
+}
+.spin-rev {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: spin 40s linear infinite reverse;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.pulse-soft {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: soft 3.2s ease-in-out infinite;
+}
+@keyframes soft {
+  50% {
+    transform: scale(1.04);
+    opacity: 0.5;
+  }
+}
+
+/* ───────── Экранные эффекты ───────── */
+.scanlines {
+  background: repeating-linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 0, rgba(255, 255, 255, 0.025) 1px, transparent 1px, transparent 3px);
+  mix-blend-mode: overlay;
+}
+.scanlines::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 120px;
+  top: -120px;
+  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--c) 9%, transparent), transparent);
+  animation: scan 7s linear infinite;
+}
+@keyframes scan {
+  to {
+    top: 100%;
+  }
+}
+.vignette {
+  background: radial-gradient(ellipse at center, transparent 45%, rgba(0, 0, 0, 0.75) 100%);
+}
+.err-flash {
+  opacity: 0;
+  background: radial-gradient(ellipse at center, transparent 30%, rgba(255, 42, 85, 0.35) 100%);
+}
+.is-error .err-flash {
+  animation: errflash 0.5s steps(2) infinite;
+}
+.is-error .hud-layer {
+  animation: shake 0.3s linear infinite;
+}
+.is-error .state-word,
+.is-error .glitch {
+  animation: rgb 0.25s steps(2) infinite;
+}
+@keyframes errflash {
+  50% {
+    opacity: 1;
+  }
+}
+@keyframes shake {
+  0% { transform: translate(0, 0); }
+  25% { transform: translate(-3px, 1px); }
+  50% { transform: translate(2px, -2px); }
+  75% { transform: translate(-1px, 2px); }
+  100% { transform: translate(0, 0); }
+}
+@keyframes rgb {
+  0% { text-shadow: 3px 0 #00e5ff, -3px 0 #ff2a55; }
+  100% { text-shadow: -3px 0 #00e5ff, 3px 0 #ff2a55; }
+}
+
+.glitch {
+  position: relative;
+}
+
+/* ───────── Загрузка ───────── */
+.boot-title {
+  text-shadow: 0 0 24px rgba(34, 211, 238, 0.7);
+  animation: bootglow 1.2s ease-in-out infinite alternate;
+}
+@keyframes bootglow {
+  from { letter-spacing: 0.5em; opacity: 0.7; }
+  to { letter-spacing: 0.65em; opacity: 1; }
+}
+
+@media (max-height: 640px) {
+  .panel .chip { display: none; }
+}
