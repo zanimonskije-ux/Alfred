@@ -53,7 +53,8 @@ tts_model.to(torch.device('cpu'))
 
 @app.get("/")
 async def serve_hud():
-    return FileResponse("hud.html")
+    return FileResponse("hud-new/dist/index.html")
+
 
 @app.get("/three.min.js")
 async def serve_three():
