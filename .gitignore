@@ -5,3 +5,5 @@ __pycache__/
 reply.mp3
 alfred_memory.json
 node_modules/
+web-panel/node_modules/
+web-panel/.next/

@@ -392,6 +392,22 @@ def listen_command():
             print('◆ Жду голос...   ', end='\r')
             return ''
 
+
+from pydantic import BaseModel
+
+class ExternalCommand(BaseModel):
+    command: str
+    speak_reply: bool = True
+
+_shared_history = []
+
+@app.post("/api/external_command")
+async def external_command(req: ExternalCommand):
+    reply = ask_agent(req.command, _shared_history)
+    if req.speak_reply and reply:
+        Thread(target=speak, args=(reply,), daemon=True).start()
+    return {"ok": True, "reply": reply}
+
 def run_fastapi_server():
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="critical")
