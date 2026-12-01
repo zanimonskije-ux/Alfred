@@ -1,24 +1,10 @@
-import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
-
-const databaseUrl = process.env.DATABASE_URL;
-
-if (!databaseUrl) {
-  throw new Error("DATABASE_URL is required");
-}
-
-const globalForDb = globalThis as typeof globalThis & {
-  __arenaNextJsPostgresqlPool?: Pool;
-};
-
-export const pool =
-  globalForDb.__arenaNextJsPostgresqlPool ??
-  new Pool({
-    connectionString: databaseUrl,
-  });
-
-if (process.env.NODE_ENV !== "production") {
-  globalForDb.__arenaNextJsPostgresqlPool = pool;
-}
-
-export const db = drizzle(pool);
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import * as schema from "./schema";
+import fs from "fs";
+const g = globalThis as unknown as { client?: PGlite };
+let client = g.client;
+if (!client) { try { client = new PGlite("./local-db"); } catch { fs.rmSync("./local-db", { recursive: true, force: true }); client = new PGlite("./local-db"); } }
+if (process.env.NODE_ENV !== "production") g.client = client;
+export const db = drizzle(client, { schema });
+if (fs.existsSync("drizzle")) { for (const f of fs.readdirSync("drizzle").filter(x => x.endsWith(".sql")).sort()) { client.exec(fs.readFileSync("drizzle/" + f, "utf8")).catch(() => {}); } }
