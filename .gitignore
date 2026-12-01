@@ -21,3 +21,12 @@ Alfred/models/*
 Alfred/overlay/node_modules/
 Alfred/hud-new/node_modules/
 
+
+# --- Telegram ---
+Alfred/telegram_config.json
+Alfred/telegram_outbox.json
+web-panel/.env
+.env
+local-db/
+.next/
+tsconfig.tsbuildinfo

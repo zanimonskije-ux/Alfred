@@ -1,4 +1,5 @@
-import { execFileSync } from "child_process";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import nodemailer from "nodemailer";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -53,7 +54,13 @@ export async function getConnector(provider: Provider) {
 
 async function cfg(provider: Provider) {
   const row = await getConnector(provider);
-  if (!row || !row.enabled) throw new Error(`Коннектор «${PROVIDERS[provider].label}» не подключён`);
+  if (!row || !row.enabled) {
+    // Telegram можно настроить без интерфейса — через переменные окружения (.env)
+    if (provider === "telegram" && process.env.TELEGRAM_BOT_TOKEN) {
+      return { botToken: process.env.TELEGRAM_BOT_TOKEN, chatId: process.env.TELEGRAM_CHAT_ID ?? "" };
+    }
+    throw new Error(`Коннектор «${PROVIDERS[provider].label}» не подключён`);
+  }
   return row.config;
 }
 
@@ -75,10 +82,67 @@ export async function telegramSend(p: { text: string; chatId?: string }) {
   need(c, "botToken");
   const chat = p.chatId || c.chatId;
   if (!chat) throw new Error("Не указан chat id");
-  const raw = execFileSync("curl.exe", ["-s", "-X", "POST", `https://api.telegram.org/bot${c.botToken}/sendMessage`, "--ssl-no-revoke", "--data-urlencode", `chat_id=${chat}`, "--data-urlencode", `text=${p.text}`], { encoding: "utf8" });
-  const data = JSON.parse(raw || "{}");
-  if (!data.ok) throw new Error(`Telegram: ${data.description ?? res.status}`);
+  const data = await telegramCall(c.botToken, "sendMessage", { chat_id: chat, text: p.text });
   return `Отправлено в Telegram (message_id ${data.result?.message_id})`;
+}
+
+const execFileAsync = promisify(execFile);
+const TG_VPN_HINT = "Telegram недоступен. Если вы в России — включите VPN и повторите.";
+
+/**
+ * Вызов Telegram Bot API. Без VPN api.telegram.org в РФ не открывается —
+ * в этом случае бросаем понятную ошибку «включите VPN».
+ * Сначала обычный fetch, на Windows при сетевой ошибке — запасной вариант через curl.exe.
+ */
+export async function telegramCall(token: string, method: string, params: Record<string, string>) {
+  const url = `https://api.telegram.org/bot${token}/${method}`;
+  let data: { ok?: boolean; description?: string; result?: { message_id?: number } & Record<string, unknown> };
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      body: new URLSearchParams(params),
+      signal: AbortSignal.timeout(15000),
+    });
+    data = (await json(res)) as typeof data;
+  } catch {
+    if (process.platform !== "win32") throw new Error(TG_VPN_HINT);
+    try {
+      const args = ["-s", "-m", "15", "-X", "POST", url, "--ssl-no-revoke"];
+      for (const [k, v] of Object.entries(params)) args.push("--data-urlencode", `${k}=${v}`);
+      const { stdout } = await execFileAsync("curl.exe", args, { encoding: "utf8" });
+      data = JSON.parse(stdout || "{}");
+    } catch {
+      throw new Error(TG_VPN_HINT);
+    }
+  }
+  if (!data.ok) throw new Error(`Telegram: ${data.description ?? "пустой ответ — проверьте VPN"}`);
+  return data;
+}
+
+/** Доступен ли Telegram прямо сейчас (т.е. включён ли VPN) и действителен ли токен. */
+export async function telegramStatus() {
+  let token = "";
+  let chatId = "";
+  try {
+    const c = await cfg("telegram");
+    token = c.botToken ?? "";
+    chatId = c.chatId ?? "";
+  } catch {
+    return { configured: false, online: false, bot: null as string | null, chatId: "", error: "Telegram не настроен" };
+  }
+  if (!token) return { configured: false, online: false, bot: null as string | null, chatId, error: "Нет токена бота" };
+  try {
+    const data = await telegramCall(token, "getMe", {});
+    return { configured: true, online: true, bot: String(data.result?.username ?? ""), chatId, error: null as string | null };
+  } catch (e) {
+    return {
+      configured: true,
+      online: false,
+      bot: null as string | null,
+      chatId,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
 }
 
 export async function vkPost(p: { message: string; ownerId?: string }) {

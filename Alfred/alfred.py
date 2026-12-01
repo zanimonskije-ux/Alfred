@@ -15,6 +15,11 @@ from urllib.parse import urlparse
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+try:
+    import telegram_bot  # связь с Telegram (нужен VPN), очередь сообщений
+except ImportError:
+    telegram_bot = None
+
 # Всегда работаем из папки со скриптом, иначе hud.html, skills/ и память не находятся
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(BASE_DIR)
@@ -411,8 +416,25 @@ def search_web(query):
     except Exception:
         return ''
 
+# Опасные PowerShell-команды не выполняем сразу: Альфред просит голосовое подтверждение.
+DANGEROUS_PS = re.compile(
+    r'\b(Remove-Item|Remove-ItemProperty|rm|del|erase|rmdir|rd|Format-Volume|Clear-Disk|Stop-Process|taskkill|'
+    r'Stop-Computer|Restart-Computer|shutdown|reg\s+delete|Set-ExecutionPolicy|Disable-NetAdapter|Uninstall-\w+)\b',
+    re.I)
+_pending_ps = None
+
 def ask_agent(prompt, history):
+    global _pending_ps
     clean_q = re.sub(r'\b(альфред|альфредо|альф)\b', '', prompt.lower()).strip(' ,.!?')
+
+    if _pending_ps:
+        if re.search(r'\b(подтверждаю|подтверди|выполняй|выполняйте)\b', clean_q):
+            cmd, _pending_ps = _pending_ps, None
+            out = run_powershell(cmd) or ''
+            return 'Прошу прощения, сэр, возникла заминка при выполнении.' if out.startswith('Ошибка') else 'Выполнено, сэр.'
+        _pending_ps = None  # любая другая фраза отменяет ожидающую команду
+        if re.search(r'\b(отмена|отмени|нет|не надо|стоп)\b', clean_q):
+            return 'Хорошо, сэр, отменил.'
     pc_info = get_pc_context()
 
     need_web = any(w in clean_q for w in ['погод', 'новост', 'курс', 'найди', 'поищи', 
@@ -421,8 +443,12 @@ def ask_agent(prompt, history):
     web_data = search_web(clean_q) if need_web else ''
     skills_data = run_custom_skills(clean_q)
 
-    if skills_data and "[Навык vision_screen]:" in skills_data:
-        return skills_data.split("[Навык vision_screen]:", 1)[1].strip()
+    # эти навыки сами формируют готовый ответ — LLM не нужна (иначе она ещё и придумает лишнюю PowerShell-команду)
+    if skills_data:
+        for direct in ('vision_screen', 'telegram_sender'):
+            tag = f'[Навык {direct}]:'
+            if tag in skills_data:
+                return skills_data.split(tag, 1)[1].split('\n[Навык ', 1)[0].strip()
 
     user_payload = f'{pc_info}\n'
     if skills_data:
@@ -453,6 +479,12 @@ def ask_agent(prompt, history):
 
         if isinstance(new_skill, dict) and new_skill.get('name'):
             save_new_skill(new_skill)
+
+        if ps_cmd and DANGEROUS_PS.search(ps_cmd):
+            _pending_ps = ps_cmd
+            print(f'⛔ Опасная команда ждёт подтверждения: {ps_cmd}')
+            reply = 'Сэр, эта команда может удалить данные или остановить программы. Скажите «подтверждаю», если уверены, или «отмена».'
+            ps_cmd = ''
 
         if ps_cmd:
             cmd_out = run_powershell(ps_cmd) or ''
@@ -515,6 +547,23 @@ def listen_command():
             return ''
 
 
+class TgMessage(BaseModel):
+    text: str
+
+@app.get("/api/telegram/status")
+async def telegram_status():
+    if telegram_bot is None:
+        return {'configured': False, 'online': False, 'pending': 0}
+    return await asyncio.to_thread(telegram_bot.status)
+
+@app.post("/api/telegram/send")
+async def telegram_send(msg: TgMessage):
+    """Отправить сообщение владельцу в Telegram. Без VPN встаёт в очередь и уходит само."""
+    if telegram_bot is None:
+        return JSONResponse({'ok': False, 'error': 'telegram_bot.py не найден'}, status_code=500)
+    status, details = await asyncio.to_thread(telegram_bot.send, msg.text[:4000])
+    return {'ok': status != 'error', 'status': status, 'details': details}
+
 class ExternalCommand(BaseModel):
     command: str
     speak_reply: bool = True
@@ -543,6 +592,8 @@ def main():
     history = []
     fastapi_thread = Thread(target=run_fastapi_server, daemon=True)
     fastapi_thread.start()
+    if telegram_bot is not None:
+        telegram_bot.start_flusher()  # досылает очередь, как только включится VPN
 
     speak('Системы самообучения и управления компьютером активированы, сэр.')
 

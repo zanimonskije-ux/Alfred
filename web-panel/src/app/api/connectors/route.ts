@@ -14,8 +14,11 @@ export async function GET() {
   const out = (Object.keys(PROVIDERS) as Provider[]).map((p) => {
     const row = rows.find((r) => r.provider === p);
     const config: Record<string, string> = {};
+    // Telegram может быть настроен через .env (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)
+    const fromEnv = p === "telegram" && !row && !!process.env.TELEGRAM_BOT_TOKEN;
     for (const f of PROVIDERS[p].fields) {
-      const v = row?.config[f.key] ?? "";
+      const envVal = fromEnv ? (f.key === "botToken" ? process.env.TELEGRAM_BOT_TOKEN : process.env.TELEGRAM_CHAT_ID) : "";
+      const v = row?.config[f.key] ?? envVal ?? "";
       config[f.key] = f.secret && v ? MASK : v;
     }
     return {
@@ -24,8 +27,8 @@ export async function GET() {
       hint: PROVIDERS[p].hint,
       fields: PROVIDERS[p].fields,
       config,
-      connected: !!row && row.enabled && Object.values(row.config).some(Boolean),
-      enabled: row?.enabled ?? false,
+      connected: fromEnv || (!!row && row.enabled && Object.values(row.config).some(Boolean)),
+      enabled: fromEnv || (row?.enabled ?? false),
     };
   });
   return Response.json({ connectors: out });
