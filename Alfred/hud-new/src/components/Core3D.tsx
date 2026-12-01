@@ -6,8 +6,6 @@ import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPa
 import { STATE_META, type AlfredStatus } from "../lib/states";
 import { getLevel } from "../lib/audio";
 
-THREE.ColorManagement.enabled = false;
-
 interface Props {
   status: AlfredStatus;
   pulse: number;
@@ -115,6 +113,7 @@ export default function Core3D({ status, pulse, flash }: Props) {
   live.current.flash = flash;
 
   useEffect(() => {
+    THREE.ColorManagement.enabled = false; // шейдеры ядра работают в «сыром» sRGB
     const mount = mountRef.current!;
     const px = Math.min(window.devicePixelRatio || 1, 2);
 

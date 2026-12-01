@@ -6,7 +6,7 @@ import { createTask, type TaskInput } from "@/lib/tasks";
 type ToolDef = {
   name: string;
   description: string;
-  properties: Record<string, { type: "string"; description: string }>;
+  properties: Record<string, { type: "string" | "boolean"; description: string }>;
   required: string[];
   title: (a: Record<string, string>) => string;
 };

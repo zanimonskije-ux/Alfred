@@ -1,6 +1,9 @@
-import { useCallback, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { Mic, MicOff, Wifi, WifiOff, Radio } from "lucide-react";
 import Core3D from "./components/Core3D";
+import Avatar3D, { type AvatarInfo, type AvatarModelRef } from "./components/Avatar3D";
+import AvatarPanel, { type ViewMode } from "./components/AvatarPanel";
+import { prettify, useAvatarServer } from "./lib/avatarApi";
 import { MatrixRain, Radar, Spectrum } from "./components/Canvas2D";
 import { BootScreen, CircleHud, Clock, LogFeed, ModuleRail, Panel, Terminal } from "./components/Hud";
 import { useAlfred } from "./hooks/useAlfred";
@@ -19,6 +22,31 @@ export default function App() {
   const [booted, setBooted] = useState(false);
   const [mic, setMic] = useState(false);
   const meta = STATE_META[data.state];
+
+  // ── визуальная модель Альфреда
+  const [view, setView] = useState<ViewMode>(() => (localStorage.getItem("alfred.view") === "core" ? "core" : "avatar"));
+  const server = useAvatarServer();
+  const [local, setLocal] = useState<{ url: string; label: string } | null>(null);
+  const [info, setInfo] = useState<AvatarInfo | null>(null);
+  const model: AvatarModelRef | null = local ?? server.selected;
+  const changeView = (v: ViewMode) => {
+    setView(v);
+    localStorage.setItem("alfred.view", v);
+  };
+  const pickServer = (name: string) => {
+    setLocal(null);
+    void server.select(name);
+  };
+  const pickFile = (f: File) => {
+    setLocal((old) => {
+      if (old) URL.revokeObjectURL(old.url);
+      return { url: URL.createObjectURL(f), label: prettify(f.name) };
+    });
+  };
+  const localLabel = local?.label ?? null;
+  const infoMemo = useMemo(() => info, [info]);
+  useEffect(() => () => { if (local) URL.revokeObjectURL(local.url); }, [local]);
+
   const onBoot = useCallback(() => setBooted(true), []);
 
   const toggleMic = async () => {
@@ -32,9 +60,15 @@ export default function App() {
       style={{ "--c": meta.hex } as CSSProperties}
     >
       <MatrixRain words={logWords} status={data.state} />
-      <div className="absolute inset-0 z-[1] mix-blend-screen">
-        <Core3D status={data.state} pulse={data.pulse} flash={flash} />
-      </div>
+      {view === "core" ? (
+        <div className="absolute inset-0 z-[1] mix-blend-screen">
+          <Core3D status={data.state} pulse={data.pulse} flash={flash} />
+        </div>
+      ) : (
+        <div className="absolute inset-0 z-[1]">
+          <Avatar3D status={data.state} flash={flash} model={model} onInfo={setInfo} />
+        </div>
+      )}
       <CircleHud />
 
       <div className="hud-layer pointer-events-none absolute inset-0 z-10 flex flex-col justify-between p-4 md:p-6">
@@ -86,6 +120,17 @@ export default function App() {
                 {mode === "live" ? "LIVE · WS /ws" : mode === "demo" ? "DEMO MODE" : "CONNECTING…"}
               </span>
             </Panel>
+            <AvatarPanel
+              view={view}
+              onView={changeView}
+              models={server.models}
+              selectedName={server.selectedName}
+              localLabel={localLabel}
+              onSelect={pickServer}
+              onFile={pickFile}
+              info={infoMemo}
+              live={mode === "live"}
+            />
             <button className="hud-btn" onClick={toggleMic}>
               {mic ? <Mic size={14} /> : <MicOff size={14} />}
               СПЕКТР МИКРОФОНА

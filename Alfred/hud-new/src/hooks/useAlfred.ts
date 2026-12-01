@@ -70,7 +70,8 @@ function pickReply(cmd: string): { module: ModuleId; log: string; reply: string 
 
 const clock = () => new Date().toLocaleTimeString("ru-RU", { hour12: false });
 
-export function useAlfred() {
+export function useAlfred(opts: { demo?: boolean } = {}) {
+  const demoEnabled = opts.demo !== false;
   const [data, setData] = useState<FullData>(initial);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [mode, setMode] = useState<LinkMode>("connecting");
@@ -85,6 +86,7 @@ export function useAlfred() {
   const timers = useRef<number[]>([]);
   const busyUntil = useRef(0);
   const lastActivity = useRef(Date.now());
+  const lastLogMsg = useRef("");
 
   const pushLog = useCallback((msg: string, state: AlfredStatus) => {
     setLogs((l) => [...l.slice(-7), { id: ++logId.current, time: clock(), msg, state }]);
@@ -115,7 +117,11 @@ export function useAlfred() {
         if (p.state === "speaking") setFlash((f) => f + 1);
         lastState.current = p.state;
       }
-      if (p.log) pushLog(p.log, p.state ?? lastState.current);
+      // бэкенд шлёт состояние ~7 раз в секунду — пишем в журнал только изменившиеся записи
+      if (p.log && p.log !== lastLogMsg.current) {
+        lastLogMsg.current = p.log;
+        pushLog(p.log, p.state ?? lastState.current);
+      }
     },
     [pushLog],
   );
@@ -252,7 +258,7 @@ export function useAlfred() {
 
   // Демо: автономные сценарии + колебания нагрузки
   useEffect(() => {
-    if (mode !== "demo") return;
+    if (mode !== "demo" || !demoEnabled) return;
     let n = 0;
     const iv = window.setInterval(() => {
       const now = Date.now();
@@ -277,7 +283,7 @@ export function useAlfred() {
       clearInterval(iv);
       clearInterval(hw);
     };
-  }, [mode, runScript]);
+  }, [mode, runScript, demoEnabled]);
 
   useEffect(() => () => clearTimers(), []);
 

@@ -8,6 +8,10 @@ silero
 omegaconf
 ddgs
 fastapi
+pydantic
 uvicorn[standard]
 mss
 Pillow
+pyautogui
+pyperclip
+pygetwindow

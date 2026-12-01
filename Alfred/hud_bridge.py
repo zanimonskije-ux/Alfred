@@ -90,6 +90,8 @@ def hook_alfred(ns):
                         r = f(*a, **kw)
                         if nm == 'ask_agent' and r:
                             set_status(text=r, log='ОТВЕТ ГОТОВ')
+                        if nm == 'listen_command' and r:
+                            set_status(text='› ' + r, log='VOICE_IN')
                         return r
                     except Exception as e:
                         set_status('error', log=f'ERR: {e}', pulse=2.8)

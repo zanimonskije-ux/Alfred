@@ -7,3 +7,17 @@ alfred_memory.json
 node_modules/
 web-panel/node_modules/
 web-panel/.next/
+# --- добавлено при аудите ---
+.env
+*.env.local
+web-panel/.env
+web-panel/local-db/
+web-panel/tsconfig.tsbuildinfo
+Alfred/agent_token.txt
+Alfred/avatar_settings.json
+Alfred/alfred_memory.json
+Alfred/models/*
+!Alfred/models/README.md
+Alfred/overlay/node_modules/
+Alfred/hud-new/node_modules/
+

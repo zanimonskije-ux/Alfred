@@ -8,8 +8,12 @@ import speech_recognition as sr
 from silero import silero_tts
 from ddgs import DDGS
 from fastapi import FastAPI, WebSocket
+from pydantic import BaseModel
 from fastapi.responses import FileResponse
-from threading import Thread
+from threading import Thread, Lock
+from urllib.parse import urlparse
+from fastapi import Request
+from fastapi.responses import JSONResponse
 
 # Всегда работаем из папки со скриптом, иначе hud.html, skills/ и память не находятся
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -51,22 +55,121 @@ print('Загрузка самообучающегося ядра Альфред
 tts_model, _ = silero_tts(language='ru', speaker='v5_ru')
 tts_model.to(torch.device('cpu'))
 
+# ───────────────────────── безопасность: только локальные страницы ─────────────────────────
+LOCAL_HOSTS = ('127.0.0.1', 'localhost', '::1')
+
+def origin_ok(origin):
+    """Запросы без Origin (python/node-агенты) пропускаем; из браузера — только с локальных страниц.
+    Иначе любой сайт в интернете мог бы слать команды Альфреду на 127.0.0.1:8000."""
+    if not origin:
+        return True
+    try:
+        return urlparse(origin).hostname in LOCAL_HOSTS
+    except Exception:
+        return False
+
+@app.middleware("http")
+async def local_only_guard(request: Request, call_next):
+    if not origin_ok(request.headers.get('origin')):
+        return JSONResponse({'ok': False, 'error': 'forbidden origin'}, status_code=403)
+    return await call_next(request)
+
+# ───────────────────────── HUD ─────────────────────────
 @app.get("/")
 async def serve_hud():
+    # тот же файл обслуживает и обычный HUD, и прозрачный оверлей (?overlay=1)
     return FileResponse("hud-new/dist/index.html")
-
 
 @app.get("/three.min.js")
 async def serve_three():
     return FileResponse("three.min.js")
 
+# ───────────────────────── визуальная модель Альфреда ─────────────────────────
+MODELS_DIR = os.path.join(BASE_DIR, 'models')
+AVATAR_FILE = os.path.join(BASE_DIR, 'avatar_settings.json')
+MODEL_EXTS = ('.vrm', '.glb', '.gltf')
+os.makedirs(MODELS_DIR, exist_ok=True)
+
+def list_models():
+    try:
+        return sorted(f for f in os.listdir(MODELS_DIR) if f.lower().endswith(MODEL_EXTS))
+    except Exception:
+        return []
+
+def load_avatar_selected():
+    try:
+        with open(AVATAR_FILE, 'r', encoding='utf-8') as f:
+            return str(json.load(f).get('model', ''))
+    except Exception:
+        return ''
+
+@app.get("/api/avatar")
+async def get_avatar():
+    models = list_models()
+    selected = load_avatar_selected()
+    if selected not in models:
+        selected = ''
+    return {'models': [{'name': m, 'url': '/models/' + m} for m in models], 'selected': selected}
+
+class AvatarChoice(BaseModel):
+    model: str = ''
+
+@app.post("/api/avatar")
+async def set_avatar(choice: AvatarChoice):
+    if choice.model and choice.model not in list_models():
+        return JSONResponse({'ok': False, 'error': 'модель не найдена в папке models'}, status_code=404)
+    with open(AVATAR_FILE, 'w', encoding='utf-8') as f:
+        json.dump({'model': choice.model}, f, ensure_ascii=False)
+    return {'ok': True}
+
+@app.get("/models/{name}")
+async def serve_model(name: str):
+    # только имя файла из списка — никаких путей вида ../
+    if name not in list_models():
+        return JSONResponse({'error': 'not found'}, status_code=404)
+    return FileResponse(os.path.join(MODELS_DIR, name))
+
+_overlay_proc = None
+
+@app.post("/api/overlay")
+async def launch_overlay():
+    """Запускает прозрачное окно Альфреда поверх рабочего стола (Electron, папка overlay/)."""
+    global _overlay_proc
+    odir = os.path.join(BASE_DIR, 'overlay')
+    if not os.path.exists(os.path.join(odir, 'package.json')):
+        return {'ok': False, 'error': 'Папка overlay не найдена'}
+    if _overlay_proc and _overlay_proc.poll() is None:
+        return {'ok': True, 'already': True}
+    cmd = 'npm start' if os.path.exists(os.path.join(odir, 'node_modules')) else 'npm install --no-audit --no-fund && npm start'
+    try:
+        _overlay_proc = subprocess.Popen(
+            cmd, cwd=odir, shell=True,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        )
+        return {'ok': True}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+# ───────────────────────── WebSocket HUD ─────────────────────────
+async def run_hud_command(cmd):
+    """Команда, набранная в терминале HUD: думаем и отвечаем голосом (не блокируя event loop)."""
+    if hud_bridge is not None:
+        hud_bridge.set_status('listening', 'mic', '› ' + cmd, 'CMD_IN', 1.4)
+    reply = await asyncio.to_thread(ask_agent, cmd, _shared_history)
+    if reply:
+        await asyncio.to_thread(speak, reply)
+
 @app.websocket("/ws")
 async def ws_live(websocket: WebSocket):
+    if not origin_ok(websocket.headers.get('origin')):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     if hud_bridge is None:
         await websocket.close()
         return
-    try:
+
+    async def sender():
         while True:
             try:
                 c, r, g = await asyncio.to_thread(hud_bridge.get_hw_stats)
@@ -75,8 +178,24 @@ async def ws_live(websocket: WebSocket):
                 pass
             await websocket.send_text(json.dumps(hud_bridge.state_data, default=str))
             await asyncio.sleep(0.15)
-    except Exception:
-        pass
+
+    async def receiver():
+        # раньше сервер только отправлял данные, и ввод в терминале HUD терялся
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                cmd = str(json.loads(raw).get('command', '')).strip()
+            except Exception:
+                continue
+            if cmd:
+                asyncio.create_task(run_hud_command(cmd[:2000]))
+
+    tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
 
 def load_memory():
     if os.path.exists(MEMORY_FILE):
@@ -161,13 +280,16 @@ def latin_to_cyrillic(text):
     }
     return ''.join(tr.get(c.lower(), c) for c in text)
 
+_speak_lock = Lock()  # голос из терминала HUD и из основного цикла не должен звучать одновременно
+
 def speak(text):
     print(f'\n✓ Альфред: {text}')
     try:
         clean = re.sub(r'[^а-яА-ЯёЁ0-9\s.,!?-]', ' ', latin_to_cyrillic(text))
-        audio = tts_model.apply_tts(text=clean, speaker=SPEAKER, sample_rate=48000)
-        sd.play(audio.numpy(), samplerate=48000)
-        sd.wait()
+        with _speak_lock:
+            audio = tts_model.apply_tts(text=clean, speaker=SPEAKER, sample_rate=48000)
+            sd.play(audio.numpy(), samplerate=48000)
+            sd.wait()
     except Exception as e:
         print(f'[Озвучка: {e}]')
 
@@ -393,8 +515,6 @@ def listen_command():
             return ''
 
 
-from pydantic import BaseModel
-
 class ExternalCommand(BaseModel):
     command: str
     speak_reply: bool = True
@@ -403,7 +523,7 @@ _shared_history = []
 
 @app.post("/api/external_command")
 async def external_command(req: ExternalCommand):
-    reply = ask_agent(req.command, _shared_history)
+    reply = await asyncio.to_thread(ask_agent, req.command, _shared_history)
     if req.speak_reply and reply:
         Thread(target=speak, args=(reply,), daemon=True).start()
     return {"ok": True, "reply": reply}
@@ -438,8 +558,9 @@ def main():
             if not text:
                 continue
 
-            triggers = ['альфред', 'альфредо', 'альф']
-            matched = next((t for t in triggers if t in text), None)
+            # слово-обращение ищем целиком, иначе «альфа», «альфабет» и т.п. будят Альфреда
+            m_wake = re.search(r'\b(альфредо|альфред|альф)\b', text)
+            matched = m_wake.group(1) if m_wake else None
             if not matched and time.time() >= active_until:
                 continue
 
