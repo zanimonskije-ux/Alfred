@@ -263,6 +263,8 @@ export async function handleUserMessage(text: string): Promise<void> {
     const msg = data.choices?.[0]?.message;
     reply = (msg?.content as string | null) ?? "";
     const calls: { function: { name: string; arguments: string } }[] = msg?.tool_calls ?? [];
+      if (!calls.length && typeof msg?.content === "string") { const m = msg.content.match(/\{\s*"name"\s*:\s*"(["]+)"\s*,\s*"arguments"\s*:\s*(\{[\s\S]*\})\s*\}/); if (m) calls.push({ function: { name: m[1], arguments: m[2] } }); }
+      if (!calls.length && typeof msg?.content === "string") { const m = msg.content.match(/\{\s*"name"\s*:\s*"(["]+)"\s*,\s*"arguments"\s*:\s*(\{[\s\S]*\})\s*\}/); if (m) calls.push({ function: { name: m[1], arguments: m[2] } }); }
     const lines: string[] = [];
     for (const call of calls) {
       const tool = TOOLS.find((t) => t.name === call.function.name);

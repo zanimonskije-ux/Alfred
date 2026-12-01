@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import nodemailer from "nodemailer";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -74,12 +75,8 @@ export async function telegramSend(p: { text: string; chatId?: string }) {
   need(c, "botToken");
   const chat = p.chatId || c.chatId;
   if (!chat) throw new Error("Не указан chat id");
-  const res = await fetch(`https://api.telegram.org/bot${c.botToken}/sendMessage`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: chat, text: p.text }),
-  });
-  const data = await json(res);
+  const raw = execFileSync("curl.exe", ["-s", "-X", "POST", `https://api.telegram.org/bot${c.botToken}/sendMessage`, "--ssl-no-revoke", "--data-urlencode", `chat_id=${chat}`, "--data-urlencode", `text=${p.text}`], { encoding: "utf8" });
+  const data = JSON.parse(raw || "{}");
   if (!data.ok) throw new Error(`Telegram: ${data.description ?? res.status}`);
   return `Отправлено в Telegram (message_id ${data.result?.message_id})`;
 }
