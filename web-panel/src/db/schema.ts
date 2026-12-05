@@ -64,3 +64,10 @@ export const connectors = pgTable("connectors", {
   enabled: boolean("enabled").notNull().default(true),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
+
+/** Долговременная память Альфреда: факты о владельце, предпочтения, правила. */
+export const memories = pgTable("memories", {
+  id: serial("id").primaryKey(),
+  fact: text("fact").notNull().unique(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});

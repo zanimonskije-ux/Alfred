@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, isOnline, type Device, type Settings, type Task } from "./api";
 import ChatPanel from "./ChatPanel";
 import ConnectorsPanel from "./ConnectorsPanel";
+import MemoryPanel from "./MemoryPanel";
 import ScreenPanel from "./ScreenPanel";
 import SettingsPanel from "./SettingsPanel";
 import TaskCard from "./TaskCard";
@@ -69,6 +70,7 @@ const TABS = [
   { id: "chat", label: "Чат", icon: "💬" },
   { id: "screen", label: "Экран", icon: "🖥" },
   { id: "tasks", label: "Журнал", icon: "📋" },
+  { id: "memory", label: "Память", icon: "🧠" },
   { id: "accounts", label: "Аккаунты", icon: "🔗" },
   { id: "settings", label: "Ноутбук", icon: "⚙️" },
 ] as const;
@@ -122,7 +124,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
   const online = isOnline(devices[0], now);
 
   return (
-    <div className="mx-auto flex h-screen max-w-5xl flex-col px-3 py-3 sm:px-5">
+    <div className="mx-auto flex h-screen max-w-6xl flex-col px-3 py-3 sm:px-5">
       <header className="flex items-center gap-3 pb-3">
         <div className="text-2xl">🎩</div>
         <div>
@@ -188,6 +190,7 @@ function Dashboard({ onLogout }: { onLogout: () => void }) {
             ))}
           </div>
         )}
+        {tab === "memory" && <MemoryPanel />}
         {tab === "accounts" && <ConnectorsPanel />}
         {tab === "settings" && <SettingsPanel devices={devices} settings={settings} now={now} reload={reload} />}
       </main>

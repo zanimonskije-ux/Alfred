@@ -26,7 +26,7 @@ const arg = (name) => {
 const URL_BASE = (arg("url") || process.env.ALFRED_URL || "").replace(/\/$/, "");
 const TOKEN = arg("token") || process.env.ALFRED_TOKEN || "";
 const CONFIRM = args.includes("--confirm");
-const POLL_MS = 2000;
+const POLL_MS = 500; // быстрый опрос — Альфред получает результаты команд почти мгновенно
 const WATCH_MS = 3000;
 
 if (!URL_BASE || !TOKEN) {
@@ -168,7 +168,7 @@ async function execute(task) {
   const p = task.payload || {};
   switch (task.kind) {
     case "alfred_skill": {
-      const r = await fetch("http://127.0.0", {
+      const r = await fetch(process.env.ALFRED_CORE_URL || "http://127.0.0.1:8000/api/external_command", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ command: String(p.command || ""), speak_reply: p.speak !== false })

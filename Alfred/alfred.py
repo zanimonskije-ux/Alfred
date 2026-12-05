@@ -1,7 +1,7 @@
 import warnings
 import asyncio
 warnings.filterwarnings('ignore')
-import os, io, re, json, time, datetime, subprocess, importlib.util
+import os, io, re, json, time, datetime, subprocess, importlib.util, queue
 import numpy as np, torch, requests, sounddevice as sd
 from scipy.io.wavfile import write
 import speech_recognition as sr
@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+import agent_core  # агентное ядро: цикл «инструмент → результат → решение», стриминг ответа
+
 try:
     import telegram_bot  # связь с Telegram (нужен VPN), очередь сообщений
 except ImportError:
@@ -26,35 +28,11 @@ os.chdir(BASE_DIR)
 
 app = FastAPI()
 
-MODEL = 'qwen2.5:7b'
 SPEAKER = 'eugene'
 MEMORY_FILE = 'alfred_memory.json'
 SKILLS_DIR = 'skills'
 os.makedirs(SKILLS_DIR, exist_ok=True)
-
-SYSTEM_PROMPT = """Ты — Альфред, самообучающийся ИИ-агент и британский дворецкий с полным доступом к Windows-компьютеру сэра и интернету.
-Ты умеешь запоминать факты о сэре, выполнять команды в PowerShell и писать для себя новые модули-навыки (плагины).
-
-ОТВЕЧАЙ СТРОГО В ФОРМАТЕ JSON:
-{
-  "ps_command": "команда для Windows PowerShell (или пустая строка)",
-  "new_memory": "новый факт/правило, которое сэр попросил запомнить о себе или о ПК (или пустая строка)",
-  "new_skill": {
-    "name": "имя_навыка_латиницей (или пустая строка)",
-    "description": "когда применять этот навык",
-    "code": "простой рабочий Python-код без сложных кавычек с функцией def run(query): возвращающей строку"
-  },
-  "reply": "твой голосовой ответ сэру (2-3 предложения, живой русский язык, лёгкая ирония, числа словами, без цифр и звёздочек)"
-}
-
-ПРАВИЛА ДЛЯ ps_command:
-Если сэр просит открыть браузер: Start-Process "https://ya.ru"
-Если просит открыть сайт или поиск на YouTube: Start-Process "https://youtube.com"
-Если просит запустить ярлык/игру с рабочего стола: Start-Process "$env:USERPROFILE\\Desktop\\ИмяЯрлыка.lnk"
-Работа с папками и файлами: New-Item, Rename-Item, Remove-Item, Set-Content.
-Если сэр просит "запомни, что..." — запиши суть в "new_memory", а "ps_command" оставь пустым.
-Если сэр просит "научись..." или "добавь себе функцию..." — напиши компактный Python-код с функцией def run(query): в "new_skill".
-"""
+# Системный промпт, инструменты и модель живут в agent_core.py (модель: ALFRED_MODEL / llm_config.json)
 
 print('Загрузка самообучающегося ядра Альфреда...')
 tts_model, _ = silero_tts(language='ru', speaker='v5_ru')
@@ -160,9 +138,7 @@ async def run_hud_command(cmd):
     """Команда, набранная в терминале HUD: думаем и отвечаем голосом (не блокируя event loop)."""
     if hud_bridge is not None:
         hud_bridge.set_status('listening', 'mic', '› ' + cmd, 'CMD_IN', 1.4)
-    reply = await asyncio.to_thread(ask_agent, cmd, _shared_history)
-    if reply:
-        await asyncio.to_thread(speak, reply)
+    await asyncio.to_thread(ask_agent, cmd, _shared_history, True)  # озвучка идёт внутри, по мере генерации
 
 @app.websocket("/ws")
 async def ws_live(websocket: WebSocket):
@@ -241,30 +217,39 @@ def save_new_skill(skill_data):
     print(f'🛠 Создан и проверен новый навык: {name}.py ({desc})')
     return True
 
+_skill_cache = {}  # имя файла -> (mtime, модуль): навыки импортируются один раз, а не на каждый запрос
+
 def run_custom_skills(query):
     results = []
     for fname in sorted(os.listdir(SKILLS_DIR)):
-        if fname.endswith('.py'):
-            fpath = os.path.join(SKILLS_DIR, fname)
-            try:
+        if not fname.endswith('.py'):
+            continue
+        fpath = os.path.join(SKILLS_DIR, fname)
+        try:
+            mtime = os.path.getmtime(fpath)
+            cached = _skill_cache.get(fname)
+            if not cached or cached[0] != mtime:
                 with open(fpath, 'r', encoding='utf-8') as f:
                     compile(f.read(), fpath, 'exec')
                 spec = importlib.util.spec_from_file_location(fname[:-3], fpath)
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
-                if hasattr(mod, 'run'):
-                    out = mod.run(query)
-                    if out:
-                        results.append(f'[Навык {fname[:-3]}]: {out}')
-            except SyntaxError as e:
-                print(f'⚠ Удаляю навык с синтаксической ошибкой {fname}: {e}')
-                try:
-                    os.remove(fpath)
-                except Exception:
-                    pass
-            except Exception as e:
-                # рантайм-ошибка (нет библиотеки, нет сети) — файл НЕ удаляем
-                print(f'⚠ Навык {fname} дал ошибку: {e}')
+                _skill_cache[fname] = (mtime, mod)
+            mod = _skill_cache[fname][1]
+            if hasattr(mod, 'run'):
+                out = mod.run(query)
+                if out:
+                    results.append(f'[Навык {fname[:-3]}]: {out}')
+        except SyntaxError as e:
+            print(f'⚠ Удаляю навык с синтаксической ошибкой {fname}: {e}')
+            _skill_cache.pop(fname, None)
+            try:
+                os.remove(fpath)
+            except Exception:
+                pass
+        except Exception as e:
+            # рантайм-ошибка (нет библиотеки, нет сети) — файл НЕ удаляем
+            print(f'⚠ Навык {fname} дал ошибку: {e}')
     return '\n'.join(results)
 
 def latin_to_cyrillic(text):
@@ -287,14 +272,76 @@ def latin_to_cyrillic(text):
 
 _speak_lock = Lock()  # голос из терминала HUD и из основного цикла не должен звучать одновременно
 
+def _tts_clean(text):
+    return re.sub(r'[^а-яА-ЯёЁ0-9\s.,!?-]', ' ', latin_to_cyrillic(text))
+
+def _synth(text):
+    clean = _tts_clean(text).strip()
+    if not re.search(r'[а-яА-ЯёЁ0-9]', clean):
+        return None
+    return tts_model.apply_tts(text=clean, speaker=SPEAKER, sample_rate=48000).numpy()
+
+class StreamSpeaker:
+    """Конвейер озвучки: пока играет фраза N, уже синтезируется фраза N+1.
+    Поэтому Альфред начинает говорить, не дожидаясь конца генерации ответа."""
+    def __init__(self):
+        self.text_q = queue.Queue()
+        self.audio_q = queue.Queue(maxsize=3)
+        self.t_synth = Thread(target=self._synth_loop, daemon=True)
+        self.t_play = Thread(target=self._play_loop, daemon=True)
+        self.t_synth.start()
+        self.t_play.start()
+
+    def say(self, sentence):
+        self.text_q.put(sentence)
+
+    def close(self, wait=True):
+        self.text_q.put(None)
+        if wait:
+            self.t_play.join()
+
+    def _synth_loop(self):
+        while True:
+            sentence = self.text_q.get()
+            if sentence is None:
+                self.audio_q.put(None)
+                return
+            try:
+                audio = _synth(sentence)
+                if audio is not None:
+                    self.audio_q.put(audio)
+            except Exception as e:
+                print(f'[Озвучка: {e}]')
+
+    def _play_loop(self):
+        with _speak_lock:
+            while True:
+                audio = self.audio_q.get()
+                if audio is None:
+                    return
+                try:
+                    sd.play(audio, samplerate=48000)
+                    sd.wait()
+                except Exception as e:
+                    print(f'[Воспроизведение: {e}]')
+
+def split_sentences(text):
+    parts = [p.strip() for p in re.split(r'(?<=[.!?…])\s+|\n+', text) if p.strip()]
+    merged = []
+    for p in parts:
+        if merged and len(merged[-1]) < 20:
+            merged[-1] += ' ' + p
+        else:
+            merged.append(p)
+    return merged
+
 def speak(text):
     print(f'\n✓ Альфред: {text}')
     try:
-        clean = re.sub(r'[^а-яА-ЯёЁ0-9\s.,!?-]', ' ', latin_to_cyrillic(text))
-        with _speak_lock:
-            audio = tts_model.apply_tts(text=clean, speaker=SPEAKER, sample_rate=48000)
-            sd.play(audio.numpy(), samplerate=48000)
-            sd.wait()
+        sp = StreamSpeaker()
+        for sentence in split_sentences(text):
+            sp.say(sentence)
+        sp.close()
     except Exception as e:
         print(f'[Озвучка: {e}]')
 
@@ -356,7 +403,7 @@ def run_powershell(cmd):
     except Exception as e:
         return f'Ошибка запуска: {e}'
 
-def fetch_webpage_text(url):
+def fetch_webpage_text(url, limit=1200):
     try:
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
         html = requests.get(url, headers=headers, timeout=6).text
@@ -364,11 +411,11 @@ def fetch_webpage_text(url):
         text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL)
         text = re.sub(r'<[^>]+>', ' ', text)
         text = re.sub(r'\s+', ' ', text).strip()
-        return text[:1200]
+        return text[:limit]
     except Exception:
         return ''
 
-def search_web(query):
+def search_web(query, force=False):
     q = query.lower()
 
     if any(w in q for w in ['курс', 'доллар', 'евро', 'юан', 'валют']):
@@ -396,18 +443,18 @@ def search_web(query):
             pass
 
     web_triggers = ['найди', 'поищи', 'кто такой', 'что такое', 'сколько стоит', 'рецепт', 'расскажи о', 'прочитай', 'в интернете', 'загугли']
-    if not any(t in q for t in web_triggers):
+    if not force and not any(t in q for t in web_triggers):
         return ''
 
     try:
         with DDGS() as ddgs:
-            results = list(ddgs.text(query, region='ru-ru', backend='lite', max_results=3))
+            results = list(ddgs.text(query, region='ru-ru', backend='lite', max_results=5 if force else 3))
             if not results:
                 return ''
             summary = []
-            for r in results[:2]:
-                summary.append(f"- {r['title']}: {r['body']}")
-            first_url = results[0].get('href', '')
+            for r in results[:5 if force else 2]:
+                summary.append(f"- {r['title']} ({r.get('href', '')}): {r['body']}")
+            first_url = '' if force else results[0].get('href', '')
             if first_url:
                 page_text = fetch_webpage_text(first_url)
                 if page_text:
@@ -423,88 +470,202 @@ DANGEROUS_PS = re.compile(
     re.I)
 _pending_ps = None
 
-def ask_agent(prompt, history):
+_agent_lock = Lock()
+
+def run_ps_full(cmd, timeout=40):
+    """PowerShell с полным выводом для агента: stdout + stderr + код возврата (модель видит, что реально произошло)."""
+    if not cmd or not cmd.strip():
+        return 'Пустая команда.'
+    cmd = re.sub(r'\\{2,}', r'\\', cmd)  # модель любит удваивать слэши
+    print(f'⚙ Выполняю: {cmd}')
+    try:
+        res = subprocess.run(
+            ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+             f'[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd}'],
+            capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=timeout,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        )
+        out = (res.stdout or '').strip()
+        err = (res.stderr or '').strip()
+        parts = [out] if out else []
+        if err:
+            parts.append('[stderr] ' + err)
+        parts.append(f'[код возврата: {res.returncode}]')
+        return '\n'.join(parts)
+    except subprocess.TimeoutExpired:
+        return f'Ошибка: команда не завершилась за {timeout} секунд.'
+    except Exception as e:
+        return f'Ошибка запуска: {e}'
+
+_SITES = {'ютуб': 'https://youtube.com', 'youtube': 'https://youtube.com', 'гугл': 'https://google.com',
+          'google': 'https://google.com', 'яндекс': 'https://ya.ru', 'браузер': 'https://ya.ru',
+          'вк': 'https://vk.com', 'вконтакте': 'https://vk.com', 'почту': 'https://mail.google.com',
+          'гитхаб': 'https://github.com', 'github': 'https://github.com'}
+
+def _plural(n, forms):
+    n = abs(n) % 100
+    if 11 <= n <= 19:
+        return forms[2]
+    n %= 10
+    return forms[0] if n == 1 else forms[1] if 2 <= n <= 4 else forms[2]
+
+def quick_answer(q):
+    """Мгновенные ответы без LLM: время, дата, открыть известный сайт."""
+    now = datetime.datetime.now()
+    if re.search(r'\b(который час|сколько времени|сколько сейчас времени|скажи время|время сейчас)\b', q):
+        return (f'Сейчас {now.hour} {_plural(now.hour, ("час", "часа", "часов"))} '
+                f'{now.minute} {_plural(now.minute, ("минута", "минуты", "минут"))}, сэр.')
+    if re.search(r'\b(какое сегодня число|какая сегодня дата|какой сегодня день|какое число)\b', q):
+        months = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря']
+        days = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье']
+        return f'Сегодня {days[now.weekday()]}, {now.day} {months[now.month - 1]}, сэр.'
+    m = re.match(r'^(?:открой|запусти|включи|зайди на)\s+(?:сайт\s+)?(.+)$', q)
+    if m and m.group(1).strip() in _SITES:
+        run_powershell(f'Start-Process "{_SITES[m.group(1).strip()]}"')
+        return 'Открываю, сэр.'
+    return None
+
+def _build_tools():
+    """Инструменты агента. Каждый возвращает строку — РЕАЛЬНЫЙ результат, который увидит модель."""
+    def t_powershell(command):
+        global _pending_ps
+        if DANGEROUS_PS.search(command):
+            _pending_ps = command
+            print(f'⛔ Опасная команда ждёт подтверждения: {command}')
+            return ('__CONFIRM__Сэр, эта команда может удалить данные или остановить программы. '
+                    'Скажите «подтверждаю», если уверены, или «отмена».')
+        return run_ps_full(command)
+
+    def t_read_file(path):
+        with open(os.path.expandvars(os.path.expanduser(path)), 'r', encoding='utf-8', errors='ignore') as f:
+            return f.read(30000)
+
+    def t_write_file(path, content):
+        full = os.path.expandvars(os.path.expanduser(path))
+        os.makedirs(os.path.dirname(os.path.abspath(full)), exist_ok=True)
+        with open(full, 'w', encoding='utf-8') as f:
+            f.write(content)
+        return f'Записано {len(content)} символов в {full}'
+
+    def t_list_dir(path):
+        full = os.path.expandvars(os.path.expanduser(path or '.'))
+        items = []
+        for name in sorted(os.listdir(full))[:200]:
+            items.append(name + ('/' if os.path.isdir(os.path.join(full, name)) else ''))
+        return '\n'.join(items) or '(папка пуста)'
+
+    def t_web_search(query):
+        return search_web(query, force=True) or 'Ничего не найдено.'
+
+    def t_fetch_url(url):
+        if not re.match(r'^https?://', url, re.I):
+            return 'Разрешены только http(s) ссылки.'
+        return fetch_webpage_text(url, limit=5000) or 'Страница недоступна.'
+
+    def t_remember(fact):
+        save_memory(fact)
+        return 'Запомнил.'
+
+    def t_create_skill(name, description, code):
+        return 'Навык создан и проверен.' if save_new_skill({'name': name, 'description': description, 'code': code}) \
+            else 'Навык отклонён: нужен корректный Python с функцией def run(query).'
+
+    return {'powershell': t_powershell, 'read_file': t_read_file, 'write_file': t_write_file,
+            'list_dir': t_list_dir, 'web_search': t_web_search, 'fetch_url': t_fetch_url,
+            'remember': t_remember, 'create_skill': t_create_skill}
+
+_TOOL_MODULE = {'powershell': 'shell', 'read_file': 'shell', 'write_file': 'shell', 'list_dir': 'shell',
+                'web_search': 'search', 'fetch_url': 'search', 'remember': 'memory', 'create_skill': 'brain'}
+
+def ask_agent(prompt, history, speak_stream=False, wait_speech=True):
+    """
+    Главный вход. speak_stream=True — ответ озвучивается по мере генерации (первая фраза звучит, пока
+    модель ещё пишет вторую); тогда возвращённый текст повторно озвучивать НЕ нужно.
+    wait_speech=False — не ждать конца озвучки (для HTTP-вызовов).
+    """
+    with _agent_lock:
+        return _ask_agent(prompt, history, speak_stream, wait_speech)
+
+def _ask_agent(prompt, history, speak_stream, wait_speech):
     global _pending_ps
     clean_q = re.sub(r'\b(альфред|альфредо|альф)\b', '', prompt.lower()).strip(' ,.!?')
+
+    def finish(reply):
+        if speak_stream and reply:
+            if wait_speech:
+                speak(reply)
+            else:
+                Thread(target=speak, args=(reply,), daemon=True).start()
+        return reply
 
     if _pending_ps:
         if re.search(r'\b(подтверждаю|подтверди|выполняй|выполняйте)\b', clean_q):
             cmd, _pending_ps = _pending_ps, None
-            out = run_powershell(cmd) or ''
-            return 'Прошу прощения, сэр, возникла заминка при выполнении.' if out.startswith('Ошибка') else 'Выполнено, сэр.'
+            out = run_ps_full(cmd)
+            return finish('Прошу прощения, сэр, возникла заминка при выполнении.' if 'Ошибка' in out[:20] or '[stderr]' in out
+                          else 'Выполнено, сэр.')
         _pending_ps = None  # любая другая фраза отменяет ожидающую команду
         if re.search(r'\b(отмена|отмени|нет|не надо|стоп)\b', clean_q):
-            return 'Хорошо, сэр, отменил.'
-    pc_info = get_pc_context()
+            return finish('Хорошо, сэр, отменил.')
 
-    need_web = any(w in clean_q for w in ['погод', 'новост', 'курс', 'найди', 'поищи', 
-                                           'сколько стоит', 'кто такой', 'что такое', 
-                                           'счет', 'матч', 'прогноз', 'интернет', 'загугли'])
-    web_data = search_web(clean_q) if need_web else ''
+    quick = quick_answer(clean_q)
+    if quick:
+        return finish(quick)
+
     skills_data = run_custom_skills(clean_q)
-
-    # эти навыки сами формируют готовый ответ — LLM не нужна (иначе она ещё и придумает лишнюю PowerShell-команду)
+    # эти навыки сами формируют готовый ответ — LLM не нужна
     if skills_data:
         for direct in ('vision_screen', 'telegram_sender'):
             tag = f'[Навык {direct}]:'
             if tag in skills_data:
-                return skills_data.split(tag, 1)[1].split('\n[Навык ', 1)[0].strip()
+                return finish(skills_data.split(tag, 1)[1].split('\n[Навык ', 1)[0].strip())
 
-    user_payload = f'{pc_info}\n'
+    context = get_pc_context()
     if skills_data:
-        user_payload += f'{skills_data}\n'
-    if web_data:
-        user_payload += f'[Свежие данные из интернета:\n{web_data}]\n'
-    user_payload += f'Запрос сэра: {clean_q or prompt}'
+        context += f'\n[Результаты навыков по этому запросу]\n{skills_data}'
 
-    messages = [{'role': 'system', 'content': SYSTEM_PROMPT}] + history[-4:] + [{'role': 'user', 'content': user_payload}]
+    speaker = StreamSpeaker() if speak_stream else None
+    spoke = []
+
+    def on_sentence(sentence):
+        if speaker is None:
+            return
+        if not spoke and hud_bridge is not None:
+            hud_bridge.set_status('speaking', 'mic', sentence, 'ОТВЕТ', 1.9)
+        spoke.append(sentence)
+        speaker.say(sentence)
+
+    def on_tool(name, args):
+        if hud_bridge is not None:
+            hud_bridge.set_status('thinking', _TOOL_MODULE.get(name, 'brain'), f'{name}…', f'TOOL: {name}', 2.2)
 
     try:
-        res = requests.post(
-            'http://localhost:11434/api/chat',
-            json={'model': MODEL, 'messages': messages, 'format': 'json', 'stream': False,
-                  'keep_alive': '30m', 'options': {'temperature': 0.3}},
-            timeout=120
-        )
-        raw_content = res.json().get('message', {}).get('content', '{}')
-        parsed = json.loads(raw_content)
-    
-        ps_cmd = str(parsed.get('ps_command') or '').strip()
-        new_mem = str(parsed.get('new_memory') or '').strip()
-        new_skill = parsed.get('new_skill') or {}
-        reply = str(parsed.get('reply') or 'Выполнено, сэр.').replace('*', '').replace('#', '').strip()
-
-        if new_mem:
-            save_memory(new_mem)
-
-        if isinstance(new_skill, dict) and new_skill.get('name'):
-            save_new_skill(new_skill)
-
-        if ps_cmd and DANGEROUS_PS.search(ps_cmd):
-            _pending_ps = ps_cmd
-            print(f'⛔ Опасная команда ждёт подтверждения: {ps_cmd}')
-            reply = 'Сэр, эта команда может удалить данные или остановить программы. Скажите «подтверждаю», если уверены, или «отмена».'
-            ps_cmd = ''
-
-        if ps_cmd:
-            cmd_out = run_powershell(ps_cmd) or ''
-            if cmd_out.startswith('Ошибка'):
-                reply = 'Прошу прощения, сэр, при выполнении системной команды возникла небольшая заминка.'
-
-        # в историю кладём только сам запрос (без контекста ПК), чтобы она не раздувалась
-        history.extend([{'role': 'user', 'content': clean_q or prompt}, {'role': 'assistant', 'content': raw_content}])
-        del history[:-20]  # in-place: прежнее присваивание history = ... не влияло на список вызывающего
+        reply = agent_core.run_agent(clean_q or prompt, history, _build_tools(), context,
+                                     on_sentence=on_sentence if speak_stream else None, on_tool=on_tool)
+        print(f'\n✓ Альфред: {reply}')
+        if hud_bridge is not None:
+            hud_bridge.set_status(text=reply, log='ОТВЕТ ГОТОВ')
         return reply
     except Exception as e:
         print(f'[Детали ошибки агента: {e}]')
-        return 'Прошу прощения, сэр, произошла небольшая заминка в обработке запроса.'
+        reply = 'Прошу прощения, сэр, не удалось связаться с языковой моделью. Проверьте, запущена ли Оллама.'
+        if speaker is not None and not spoke:
+            speaker.say(reply)
+        return reply
+    finally:
+        if speaker is not None:
+            speaker.close(wait=wait_speech)
+            if hud_bridge is not None:
+                hud_bridge.set_status('idle', pulse=1.0)
+
+_noise_floor = 20.0
 
 def listen_command():
     fs = 16000
-    chunk_samples = int(fs * 0.25)
-    silence_limit = 6
-    max_chunks = 60
-    threshold = 65
+    chunk_samples = int(fs * 0.2)   # короче окно — быстрее реакция
+    silence_limit = 5               # одна секунда тишины = конец фразы (раньше 1.5 с)
+    max_chunks = 75
+    global _noise_floor
 
     print('◆ Жду голос...   ', end='\r')
     audio_chunks = []
@@ -515,8 +676,10 @@ def listen_command():
         while True:
             data, _ = stream.read(chunk_samples)
             volume = np.abs(data).mean()
+            threshold = max(65, _noise_floor * 2.6)  # порог подстраивается под фоновый шум
 
             if not speaking:
+                _noise_floor = _noise_floor * 0.95 + volume * 0.05
                 if volume > threshold:
                     speaking = True
                     print('● Записываю речь...', end='\r')
@@ -572,9 +735,7 @@ _shared_history = []
 
 @app.post("/api/external_command")
 async def external_command(req: ExternalCommand):
-    reply = await asyncio.to_thread(ask_agent, req.command, _shared_history)
-    if req.speak_reply and reply:
-        Thread(target=speak, args=(reply,), daemon=True).start()
+    reply = await asyncio.to_thread(ask_agent, req.command, _shared_history, bool(req.speak_reply), False)
     return {"ok": True, "reply": reply}
 
 def run_fastapi_server():
@@ -589,17 +750,18 @@ except ImportError:
     print('⚠ hud_bridge не найден, работаю без визуальной панели')
 
 def main():
-    history = []
+    history = _shared_history  # одна история на голос, HUD и внешние команды
     fastapi_thread = Thread(target=run_fastapi_server, daemon=True)
     fastapi_thread.start()
     if telegram_bot is not None:
         telegram_bot.start_flusher()  # досылает очередь, как только включится VPN
 
+    Thread(target=agent_core.warmup, daemon=True).start()  # модель грузится в память, пока Альфред здоровается
     speak('Системы самообучения и управления компьютером активированы, сэр.')
 
     mem = load_memory()
     if any('новост' in m.lower() and ('запуск' in m.lower() or 'старт' in m.lower()) for m in mem):
-        speak(ask_agent('расскажи свежие главные новости на сегодня согласно моей просьбе при запуске', history))
+        ask_agent('расскажи свежие главные новости на сегодня согласно моей просьбе при запуске', history, True)
 
     active_until = 0
 
@@ -632,7 +794,7 @@ def main():
                 active_until = time.time() + 25
                 continue
 
-            speak(ask_agent(command, history))
+            ask_agent(command, history, True)
             active_until = time.time() + 25
         
         except KeyboardInterrupt:

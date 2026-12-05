@@ -1,32 +1,12 @@
-__pycache__/
-*.pyc
-*.bak
-*.patch
-reply.mp3
-alfred_memory.json
-node_modules/
-web-panel/node_modules/
-web-panel/.next/
-# --- добавлено при аудите ---
+node_modules
+.next
 .env
-*.env.local
-web-panel/.env
-web-panel/local-db/
-web-panel/tsconfig.tsbuildinfo
+*.tsbuildinfo
+local-db
+Alfred/hud-new/node_modules
+Alfred/overlay/node_modules
 Alfred/agent_token.txt
-Alfred/avatar_settings.json
-Alfred/alfred_memory.json
-Alfred/models/*
-!Alfred/models/README.md
-Alfred/overlay/node_modules/
-Alfred/hud-new/node_modules/
-
-
-# --- Telegram ---
 Alfred/telegram_config.json
-Alfred/telegram_outbox.json
-web-panel/.env
-.env
-local-db/
-.next/
-tsconfig.tsbuildinfo
+
+# --- LLM ---
+Alfred/llm_config.json

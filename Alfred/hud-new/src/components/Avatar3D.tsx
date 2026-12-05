@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { STATE_META, type AlfredStatus } from "../lib/states";
 import { getLevel } from "../lib/audio";
 import { clamp, type AvatarRig } from "../lib/avatarCore";
@@ -66,20 +67,46 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
     renderer.setPixelRatio(px);
     renderer.setClearColor(0x000000, 0);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.style.cssText = "position:absolute;inset:0;width:100%;height:100%";
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
+    // карта окружения: реалистичные отражения на коже, золоте, лаке
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environment = envTex;
+    scene.environmentIntensity = 0.55;
     const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 50);
 
     const cur = new THREE.Color(STATE_META.idle.hex);
     const target = new THREE.Color(STATE_META.idle.hex);
 
     // свет
-    scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x1a2232, 1.1));
+    scene.add(new THREE.HemisphereLight(0xdfe9ff, 0x1a1f2b, 0.45));
     const key = new THREE.DirectionalLight(0xfff1e0, 2.6);
     key.position.set(1.6, 2.6, 3.2);
+    key.castShadow = true;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.camera.left = -1.4;
+    key.shadow.camera.right = 1.4;
+    key.shadow.camera.top = 2.4;
+    key.shadow.camera.bottom = -0.4;
+    key.shadow.camera.near = 0.5;
+    key.shadow.camera.far = 9;
+    key.shadow.bias = -0.0004;
+    key.shadow.normalBias = 0.012;
     scene.add(key);
+    // пол принимает мягкую тень от фигуры
+    const floorShadow = new THREE.Mesh(new THREE.CircleGeometry(3, 48), new THREE.ShadowMaterial({ opacity: 0.4 }));
+    floorShadow.rotation.x = -Math.PI / 2;
+    floorShadow.position.y = 0.001;
+    floorShadow.receiveShadow = true;
+    scene.add(floorShadow);
     const fill = new THREE.DirectionalLight(0xa9c8ff, 0.8);
     fill.position.set(-2.4, 1.2, 2.2);
     scene.add(fill);
@@ -303,6 +330,8 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
       apiRef.current = null;
       if (rig) figure.remove((rig as AvatarRig).root);
       glow.dispose();
+      envTex.dispose();
+      pmrem.dispose();
       shadow.geometry.dispose();
       (shadow.material as THREE.Material).dispose();
       disc.geometry.dispose();
