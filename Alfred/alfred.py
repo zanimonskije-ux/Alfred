@@ -1,7 +1,7 @@
 import warnings
 import asyncio
 warnings.filterwarnings('ignore')
-import os, io, re, json, time, datetime, subprocess, importlib.util, queue
+import os, io, re, json, time, datetime, subprocess, importlib.util, queue, collections
 import numpy as np, torch, requests, sounddevice as sd
 from scipy.io.wavfile import write
 import speech_recognition as sr
@@ -16,6 +16,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import agent_core  # агентное ядро: цикл «инструмент → результат → решение», стриминг ответа
+import learning    # самообучение: мир, опыт, уроки, макросы, авто-навыки, подстройка скорости
 
 try:
     import telegram_bot  # связь с Telegram (нужен VPN), очередь сообщений
@@ -35,8 +36,12 @@ os.makedirs(SKILLS_DIR, exist_ok=True)
 # Системный промпт, инструменты и модель живут в agent_core.py (модель: ALFRED_MODEL / llm_config.json)
 
 print('Загрузка самообучающегося ядра Альфреда...')
+# Ryzen 5 4600H: 6 физических ядер. Озвучке — 4 потока, остальные нужны Ollama/распознаванию:
+# так синтез следующей фразы не душит генерацию ответа. (Переопределить: ALFRED_TTS_THREADS)
+torch.set_num_threads(int(os.environ.get('ALFRED_TTS_THREADS', '4')))
 tts_model, _ = silero_tts(language='ru', speaker='v5_ru')
-tts_model.to(torch.device('cpu'))
+# Озвучка на CPU: Silero работает в разы быстрее реального времени, а 4 ГБ видеопамяти нужны языковой модели.
+tts_model.to(torch.device(os.environ.get('ALFRED_TTS_DEVICE', 'cpu')))
 
 # ───────────────────────── безопасность: только локальные страницы ─────────────────────────
 LOCAL_HOSTS = ('127.0.0.1', 'localhost', '::1')
@@ -114,8 +119,7 @@ async def serve_model(name: str):
 
 _overlay_proc = None
 
-@app.post("/api/overlay")
-async def launch_overlay():
+def launch_overlay():
     """Запускает прозрачное окно Альфреда поверх рабочего стола (Electron, папка overlay/)."""
     global _overlay_proc
     odir = os.path.join(BASE_DIR, 'overlay')
@@ -132,6 +136,80 @@ async def launch_overlay():
         return {'ok': True}
     except Exception as e:
         return {'ok': False, 'error': str(e)}
+
+@app.post("/api/overlay")
+async def launch_overlay_api():
+    return await asyncio.to_thread(launch_overlay)
+
+# Настройки «Альфред на рабочем столе»: единый источник правды для HUD, голоса и Electron-окна.
+OVERLAY_SETTINGS_FILE = os.path.join(BASE_DIR, 'overlay_settings.json')
+OVERLAY_DEFAULTS = {'roam': 'off', 'scale': 1.0, 'mini': False, 'speed': 1.0, 'rev': 0}
+ROAM_MODES = ('off', 'floor', 'free', 'follow')  # стоит · гуляет по низу экрана · по всему экрану · идёт за курсором
+_overlay_lock = Lock()
+
+def load_overlay_settings():
+    cfg = dict(OVERLAY_DEFAULTS)
+    try:
+        with open(OVERLAY_SETTINGS_FILE, 'r', encoding='utf-8') as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    cfg['roam'] = cfg['roam'] if cfg['roam'] in ROAM_MODES else 'off'
+    cfg['scale'] = max(0.25, min(1.6, float(cfg.get('scale', 1.0))))
+    cfg['speed'] = max(0.3, min(3.0, float(cfg.get('speed', 1.0))))
+    cfg['mini'] = bool(cfg.get('mini', False))
+    return cfg
+
+def update_overlay_settings(**patch):
+    with _overlay_lock:
+        cfg = load_overlay_settings()
+        cfg.update({k: v for k, v in patch.items() if k in OVERLAY_DEFAULTS and k != 'rev' and v is not None})
+        cfg['rev'] = int(cfg.get('rev', 0)) + 1
+        tmp = OVERLAY_SETTINGS_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False)
+        os.replace(tmp, OVERLAY_SETTINGS_FILE)
+    return load_overlay_settings() | {'rev': cfg['rev']}
+
+class OverlaySettingsIn(BaseModel):
+    roam: str | None = None
+    scale: float | None = None
+    mini: bool | None = None
+    speed: float | None = None
+
+@app.get("/api/overlay/settings")
+async def get_overlay_settings():
+    return load_overlay_settings() | {'running': bool(_overlay_proc and _overlay_proc.poll() is None)}
+
+@app.post("/api/overlay/settings")
+async def set_overlay_settings(body: OverlaySettingsIn):
+    patch = body.model_dump()
+    if patch.get('roam') not in ROAM_MODES:
+        patch['roam'] = None
+    if patch.get('scale') is not None:
+        patch['scale'] = max(0.25, min(1.6, patch['scale']))
+    if patch.get('speed') is not None:
+        patch['speed'] = max(0.3, min(3.0, patch['speed']))
+    return update_overlay_settings(**patch)
+
+# ───────────────────────── самообучение: API ─────────────────────────
+@app.get("/api/learning/status")
+async def learning_status():
+    return await asyncio.to_thread(learning.status)
+
+class LearningToggle(BaseModel):
+    enabled: bool | None = None
+    auto_skills: bool | None = None
+    world: bool | None = None
+
+@app.post("/api/learning/config")
+async def learning_config(body: LearningToggle):
+    return learning.set_config(**{k: v for k, v in body.model_dump().items() if v is not None})
+
+@app.post("/api/learning/refresh")
+async def learning_refresh():
+    n = await asyncio.to_thread(learning.refresh_world, True)
+    return {'ok': True, 'new': n}
 
 # ───────────────────────── WebSocket HUD ─────────────────────────
 async def run_hud_command(cmd):
@@ -151,14 +229,21 @@ async def ws_live(websocket: WebSocket):
         return
 
     async def sender():
+        last, last_sent, last_hw = None, 0.0, 0.0
         while True:
-            try:
-                c, r, g = await asyncio.to_thread(hud_bridge.get_hw_stats)
-                hud_bridge.state_data.update({'cpu': c, 'ram': r, 'gpu': g})
-            except Exception:
-                pass
-            await websocket.send_text(json.dumps(hud_bridge.state_data, default=str))
-            await asyncio.sleep(0.15)
+            now = time.time()
+            if now - last_hw > 1.0:  # загрузка CPU/RAM/GPU обновляется раз в секунду — чаще не нужно
+                last_hw = now
+                try:
+                    c, r, g = await asyncio.to_thread(hud_bridge.get_hw_stats)
+                    hud_bridge.state_data.update({'cpu': c, 'ram': r, 'gpu': g})
+                except Exception:
+                    pass
+            payload = json.dumps(hud_bridge.state_data, default=str)
+            if payload != last or now - last_sent > 1.0:  # шлём только изменения (+ «пульс» раз в секунду)
+                await websocket.send_text(payload)
+                last, last_sent = payload, now
+            await asyncio.sleep(0.1)
 
     async def receiver():
         # раньше сервер только отправлял данные, и ввод в терминале HUD терялся
@@ -212,6 +297,15 @@ def save_new_skill(skill_data):
         print(f'⚠ Навык отклонён из-за опечатки модели: {e}')
         return False
     header = f'# DESCRIPTION: {desc}\n'
+    if os.path.exists(filepath):
+        # Раньше модель могла молча перезаписать рабочий навык «заглушкой» (так vk_sender.py стал отвечать
+        # «Отправлено в ВК» на ЛЮБОЙ запрос). Теперь старая версия сначала сохраняется в skills/_backup.
+        bdir = os.path.join(SKILLS_DIR, '_backup')
+        os.makedirs(bdir, exist_ok=True)
+        try:
+            os.replace(filepath, os.path.join(bdir, f'{name}.{int(time.time())}.py.bak'))
+        except Exception:
+            pass
     with open(filepath, 'w', encoding='utf-8') as f:
         f.write(header + code)
     print(f'🛠 Создан и проверен новый навык: {name}.py ({desc})')
@@ -250,6 +344,7 @@ def run_custom_skills(query):
         except Exception as e:
             # рантайм-ошибка (нет библиотеки, нет сети) — файл НЕ удаляем
             print(f'⚠ Навык {fname} дал ошибку: {e}')
+            learning.skill_failed(fname)  # самописные навыки после 3 ошибок отключаются сами
     return '\n'.join(results)
 
 def latin_to_cyrillic(text):
@@ -275,11 +370,28 @@ _speak_lock = Lock()  # голос из терминала HUD и из осно�
 def _tts_clean(text):
     return re.sub(r'[^а-яА-ЯёЁ0-9\s.,!?-]', ' ', latin_to_cyrillic(text))
 
+_tts_cache = {}  # готовые фразы («Да, сэр?», «Открываю, сэр.») звучат мгновенно — без повторного синтеза
+_TTS_CACHE_MAX = 120
+
 def _synth(text):
     clean = _tts_clean(text).strip()
     if not re.search(r'[а-яА-ЯёЁ0-9]', clean):
         return None
-    return tts_model.apply_tts(text=clean, speaker=SPEAKER, sample_rate=48000).numpy()
+    audio = _tts_cache.get(clean)
+    if audio is None:
+        audio = tts_model.apply_tts(text=clean, speaker=SPEAKER, sample_rate=48000).numpy()
+        if len(clean) < 90:
+            if len(_tts_cache) >= _TTS_CACHE_MAX:
+                _tts_cache.pop(next(iter(_tts_cache)))
+            _tts_cache[clean] = audio
+    return audio
+
+def _prewarm_tts():
+    for ph in ('Да, сэр?', 'Выполнено, сэр.', 'Открываю, сэр.', 'Слушаюсь, сэр.', 'Всегда к вашим услугам, сэр.'):
+        try:
+            _synth(ph)
+        except Exception:
+            pass
 
 class StreamSpeaker:
     """Конвейер озвучки: пока играет фраза N, уже синтезируется фраза N+1.
@@ -345,7 +457,12 @@ def speak(text):
     except Exception as e:
         print(f'[Озвучка: {e}]')
 
-def get_pc_context():
+_desktop_cache = {'t': 0, 'items': []}
+
+def _desktop_items():
+    """Список ярлыков меняется редко — перечитываем раз в 30 секунд, а не на каждый запрос."""
+    if time.time() - _desktop_cache['t'] < 30:
+        return _desktop_cache['items']
     desktop = os.path.join(os.path.expanduser('~'), 'Desktop')
     pub_desktop = os.path.join(os.environ.get('PUBLIC', r'C:\Users\Public'), 'Desktop')
     items = []
@@ -355,22 +472,23 @@ def get_pc_context():
                 items.extend([f for f in os.listdir(d) if f.lower() != 'desktop.ini'])
             except Exception:
                 pass
+    _desktop_cache.update(t=time.time(), items=items[:40])
+    return _desktop_cache['items']
 
+def get_pc_context():
+    items = _desktop_items()
     now = datetime.datetime.now()
     months = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
               'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря']
     days = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье']
     date_str = f'{now.day} {months[now.month-1]} {now.year} года, {days[now.weekday()]}, время {now.hour}:{now.minute:02d}'
 
-    mem = load_memory()
-    mem_str = '; '.join(mem) if mem else 'пока нет записей'
-
-    skills_list = [f[:-3] for f in os.listdir(SKILLS_DIR) if f.endswith('.py')]
+    mem = load_memory()[-25:]  # свежие факты важнее; длинная память = медленный префилл
+    mem_str = '; '.join(mem)[:900] if mem else 'пока нет записей'
 
     return (
         f'[Дата и время: {date_str}]\n'
         f'[Долговременная память о сэре: {mem_str}]\n'
-        f'[Установленные навыки-плагины: {", ".join(skills_list) if skills_list else "базовые"}]\n'
         f'[Ярлыки и папки на Рабочем столе: {", ".join(items) if items else "пусто"}]'
     )
 
@@ -509,8 +627,79 @@ def _plural(n, forms):
     n %= 10
     return forms[0] if n == 1 else forms[1] if 2 <= n <= 4 else forms[2]
 
+_ROAM_FREE = re.compile(r'\b(гуляй|погуляй|прогуляйся|походи)\b.*\b(весь экран|всему экрану|везде|где хочешь|где угодно)\b')
+_ROAM_FLOOR = re.compile(r'\b(гуляй|погуляй|прогуляйся|походи|иди гулять)\b')
+_ROAM_FOLLOW = re.compile(r'\b(иди ко мне|следуй за (мной|курсором|мышкой)|ходи за (мной|курсором|мышкой))\b')
+_ROAM_OFF = re.compile(r'\b(стой|остановись|не гуляй|перестань гулять|хватит гулять|замри|стой на месте)\b')
+_SMALLER = re.compile(r'\b(уменьшись|стань (поменьше|меньше|маленьким))\b')
+_BIGGER = re.compile(r'\b(увеличься|стань (побольше|больше|большим))\b')
+_MINI = re.compile(r'\b(свернись|мини режим|в мини режим|спрячься в уголок|стань иконкой)\b')
+_FULL = re.compile(r'\b(развернись|во весь рост|полный рост|вернись в полный рост)\b')
+_SHOW = re.compile(r'\b(выйди на рабочий стол|выходи на рабочий стол|выходи гулять|появись на экране)\b')
+
+def overlay_command(q):
+    """Голосовое управление «Альфредом на рабочем столе» — без обращения к LLM."""
+    cur = load_overlay_settings()
+    patch, say = None, None
+    if _SHOW.search(q):
+        r = launch_overlay()
+        return 'Выхожу на рабочий стол, сэр.' if r.get('ok') else 'Не получилось запустить оверлей, сэр: ' + str(r.get('error', ''))
+    if _ROAM_FREE.search(q):
+        patch, say = {'roam': 'free'}, 'С удовольствием прогуляюсь по всему экрану, сэр.'
+    elif _ROAM_FOLLOW.search(q):
+        patch, say = {'roam': 'follow'}, 'Иду к вам, сэр.'
+    elif _ROAM_OFF.search(q):
+        patch, say = {'roam': 'off'}, 'Замираю, сэр.'
+    elif _ROAM_FLOOR.search(q):
+        patch, say = {'roam': 'floor'}, 'Пойду разомну ноги, сэр.'
+    elif _SMALLER.search(q):
+        patch, say = {'scale': max(0.25, round(cur['scale'] - 0.2, 2)), 'mini': False}, 'Уменьшаюсь, сэр.'
+    elif _BIGGER.search(q):
+        patch, say = {'scale': min(1.6, round(cur['scale'] + 0.2, 2)), 'mini': False}, 'Увеличиваюсь, сэр.'
+    elif _MINI.search(q):
+        patch, say = {'mini': True}, 'Сворачиваюсь, сэр.'
+    elif _FULL.search(q):
+        patch, say = {'mini': False}, 'Встаю во весь рост, сэр.'
+    if not patch:
+        return None
+    update_overlay_settings(**patch)
+    if not (_overlay_proc and _overlay_proc.poll() is None):
+        say += ' Окно на рабочем столе пока не запущено — скажите «выйди на рабочий стол».'
+    return say
+
+_Q_WORLD = re.compile(r'^(?:расскажи |скажи )?(?:что (?:там )?(?:нового )?(?:в мире|происходит(?: в мире)?|нового)|'
+                      r'(?:какие |последние |главные |свежие )?новости(?: сегодня| мира)?|что в мире(?: происходит)?)$')
+_Q_REPORT = re.compile(r'(чему ты (научился|научилась)|что ты узнал|как ты (улучшился|развиваешься|учишься)|отч[её]т о (само)?обучении)')
+_Q_UNDO = re.compile(r'((отмени|откати|удали) (последнее )?(улучшение|обучение)|отмени (последний )?навык)')
+
+def learning_command(q):
+    if _Q_WORLD.match(q.strip(' ?!.')):
+        ans = learning.world_answer(q)
+        if ans:
+            return ans
+    if _Q_REPORT.search(q):
+        return learning.report()
+    if _Q_UNDO.search(q):
+        return learning.undo_last()
+    if re.search(r'\b(выключи|отключи) самообучение\b', q):
+        learning.set_config(enabled=False)
+        return 'Самообучение отключено, сэр. Уже накопленные знания остаются.'
+    if re.search(r'\b(включи|запусти) самообучение\b', q):
+        learning.set_config(enabled=True)
+        return 'Самообучение включено, сэр. Продолжаю развиваться.'
+    if re.search(r'\b(обнови|обнови-ка) (знания|новости|мир)\b', q):
+        Thread(target=learning.refresh_world, args=(True,), daemon=True).start()
+        return 'Обновляю картину мира, сэр.'
+    return None
+
 def quick_answer(q):
-    """Мгновенные ответы без LLM: время, дата, открыть известный сайт."""
+    """Мгновенные ответы без LLM: время, дата, сайты, управление окном на рабочем столе, мир и самообучение."""
+    ov = overlay_command(q)
+    if ov:
+        return ov
+    lc = learning_command(q)
+    if lc:
+        return lc
     now = datetime.datetime.now()
     if re.search(r'\b(который час|сколько времени|сколько сейчас времени|скажи время|время сейчас)\b', q):
         return (f'Сейчас {now.hour} {_plural(now.hour, ("час", "часа", "часов"))} '
@@ -586,8 +775,30 @@ def ask_agent(prompt, history, speak_stream=False, wait_speech=True):
     with _agent_lock:
         return _ask_agent(prompt, history, speak_stream, wait_speech)
 
+def _track_tools(impl, used):
+    """Оборачивает инструменты: запоминаем, что вызывалось и удалось ли — это сырьё для самообучения."""
+    def wrap(name, fn):
+        def w(**kw):
+            try:
+                out = fn(**kw)
+            except Exception:
+                used.append({'name': name, 'args': kw, 'ok': False})
+                raise
+            sout = str(out)
+            bad = sout.startswith(('Ошибка', '__CONFIRM__', 'Навык отклонён')) or '[stderr]' in sout \
+                or bool(re.search(r'\[код возврата: (?!0)', sout))
+            used.append({'name': name, 'args': kw, 'ok': not bad})
+            return out
+        return w
+    return {k: wrap(k, f) for k, f in impl.items()}
+
+def _ps_ok(out):
+    return '[код возврата: 0]' in out and '[stderr]' not in out
+
 def _ask_agent(prompt, history, speak_stream, wait_speech):
     global _pending_ps
+    t0 = time.time()
+    learning.touch()
     clean_q = re.sub(r'\b(альфред|альфредо|альф)\b', '', prompt.lower()).strip(' ,.!?')
 
     def finish(reply):
@@ -608,9 +819,25 @@ def _ask_agent(prompt, history, speak_stream, wait_speech):
         if re.search(r'\b(отмена|отмени|нет|не надо|стоп)\b', clean_q):
             return finish('Хорошо, сэр, отменил.')
 
+    # оценка предыдущего ответа («молодец», «не то») — обучающий сигнал; одна лишь оценка не требует модели
+    fb, only = learning.feedback(clean_q)
+    if fb and only:
+        return finish('Благодарю, сэр.' if fb == 'good' else 'Прошу прощения, сэр. Учту на будущее.')
+
     quick = quick_answer(clean_q)
     if quick:
         return finish(quick)
+
+    # привычные действия, которые уже не раз удавались, выполняем сразу — без ожидания языковой модели
+    macro = learning.match_macro(clean_q)
+    if macro:
+        results = [run_ps_full(t['args'].get('command', '')) for t in macro['tools'] if t['name'] == 'powershell']
+        if results and all(_ps_ok(r) for r in results):
+            learning.macro_used(macro['norm'], True)
+            learning.record(prompt, macro['reply'], [], time.time() - t0, via='macro')
+            print(f'⚡ Макрос «{macro["norm"]}» — выполнено без модели за {time.time() - t0:.2f} с')
+            return finish(macro['reply'])
+        learning.macro_used(macro['norm'], False)
 
     skills_data = run_custom_skills(clean_q)
     # эти навыки сами формируют готовый ответ — LLM не нужна
@@ -621,11 +848,15 @@ def _ask_agent(prompt, history, speak_stream, wait_speech):
                 return finish(skills_data.split(tag, 1)[1].split('\n[Навык ', 1)[0].strip())
 
     context = get_pc_context()
+    for extra in (learning.world_context(clean_q), learning.lessons_context(clean_q)):
+        if extra:
+            context += '\n' + extra
     if skills_data:
         context += f'\n[Результаты навыков по этому запросу]\n{skills_data}'
 
     speaker = StreamSpeaker() if speak_stream else None
     spoke = []
+    used = []
 
     def on_sentence(sentence):
         if speaker is None:
@@ -640,9 +871,11 @@ def _ask_agent(prompt, history, speak_stream, wait_speech):
             hud_bridge.set_status('thinking', _TOOL_MODULE.get(name, 'brain'), f'{name}…', f'TOOL: {name}', 2.2)
 
     try:
-        reply = agent_core.run_agent(clean_q or prompt, history, _build_tools(), context,
-                                     on_sentence=on_sentence if speak_stream else None, on_tool=on_tool)
-        print(f'\n✓ Альфред: {reply}')
+        reply = agent_core.run_agent(clean_q or prompt, history, _track_tools(_build_tools(), used), context,
+                                     on_sentence=on_sentence if speak_stream else None, on_tool=on_tool,
+                                     tuning=learning.tuning())
+        print(f'\n✓ Альфред: {reply}  [{time.time() - t0:.1f} с]')
+        learning.record(prompt, reply, used, time.time() - t0)
         if hud_bridge is not None:
             hud_bridge.set_status(text=reply, log='ОТВЕТ ГОТОВ')
         return reply
@@ -653,6 +886,7 @@ def _ask_agent(prompt, history, speak_stream, wait_speech):
             speaker.say(reply)
         return reply
     finally:
+        learning.touch()
         if speaker is not None:
             speaker.close(wait=wait_speech)
             if hud_bridge is not None:
@@ -662,13 +896,14 @@ _noise_floor = 20.0
 
 def listen_command():
     fs = 16000
-    chunk_samples = int(fs * 0.2)   # короче окно — быстрее реакция
-    silence_limit = 5               # одна секунда тишины = конец фразы (раньше 1.5 с)
-    max_chunks = 75
+    chunk_samples = int(fs * 0.15)  # короче окно — быстрее реакция
+    silence_limit = 5               # ≈0,75 секунды тишины = конец фразы (раньше 1,5 с)
+    max_chunks = 100
     global _noise_floor
 
     print('◆ Жду голос...   ', end='\r')
     audio_chunks = []
+    preroll = collections.deque(maxlen=3)  # пока молчим, храним последние 0,45 с: начало слова «Альфред» больше не режется
     speaking = False
     silent_chunks = 0
 
@@ -683,7 +918,10 @@ def listen_command():
                 if volume > threshold:
                     speaking = True
                     print('● Записываю речь...', end='\r')
+                    audio_chunks.extend(preroll)
                     audio_chunks.append(data.copy())
+                else:
+                    preroll.append(data.copy())
             else:
                 audio_chunks.append(data.copy())
                 if volume < threshold:
@@ -757,6 +995,10 @@ def main():
         telegram_bot.start_flusher()  # досылает очередь, как только включится VPN
 
     Thread(target=agent_core.warmup, daemon=True).start()  # модель грузится в память, пока Альфред здоровается
+    Thread(target=_prewarm_tts, daemon=True).start()       # частые фразы синтезируются заранее
+    # самообучение: следит за миром, разбирает ошибки, пишет навыки, подстраивает скорость — пока Альфред включён
+    learning.start(llm=agent_core.simple_complete,
+                   busy=lambda: _agent_lock.locked() or _speak_lock.locked())
     speak('Системы самообучения и управления компьютером активированы, сэр.')
 
     mem = load_memory()
@@ -796,6 +1038,8 @@ def main():
 
             ask_agent(command, history, True)
             active_until = time.time() + 25
+            for note in learning.pop_announcements():  # «Сэр, я освоил новый навык…»
+                speak(note)
         
         except KeyboardInterrupt:
             speak('До встречи, сэр.')

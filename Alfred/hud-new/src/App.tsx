@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
-import { Mic, MicOff, Wifi, WifiOff, Radio } from "lucide-react";
+import { Mic, MicOff, Wifi, WifiOff, Radio, Brain, Footprints } from "lucide-react";
 import Core3D from "./components/Core3D";
 import Avatar3D, { type AvatarInfo, type AvatarModelRef } from "./components/Avatar3D";
 import AvatarPanel, { type ViewMode } from "./components/AvatarPanel";
+import DeskPanel from "./components/DeskPanel";
+import LearningPanel from "./components/LearningPanel";
 import { prettify, useAvatarServer } from "./lib/avatarApi";
 import { MatrixRain, Radar, Spectrum } from "./components/Canvas2D";
 import { BootScreen, CircleHud, Clock, LogFeed, ModuleRail, Panel, Terminal } from "./components/Hud";
@@ -21,6 +23,7 @@ export default function App() {
   const { data, logs, logWords, mode, flash, ask, testState } = useAlfred();
   const [booted, setBooted] = useState(false);
   const [mic, setMic] = useState(false);
+  const [side, setSide] = useState<"desk" | "learn" | null>(null);
   const meta = STATE_META[data.state];
 
   // ── визуальная модель Альфреда
@@ -113,7 +116,7 @@ export default function App() {
         <div className="flex flex-1 items-center justify-between">
           <ModuleRail active={data.module} />
 
-          <div className="pointer-events-auto hidden flex-col items-end gap-3 md:flex">
+          <div className="pointer-events-auto hidden max-h-full flex-col items-end gap-3 overflow-y-auto overflow-x-hidden py-1 pr-1 md:flex">
             <Panel className="flex items-center gap-2 px-3 py-2 text-[10px] tracking-[0.3em]">
               {mode === "live" ? <Wifi size={13} className="text-emerald-400" /> : <WifiOff size={13} className="text-amber-400" />}
               <span className={mode === "live" ? "text-emerald-400" : "text-amber-300"}>
@@ -131,6 +134,14 @@ export default function App() {
               info={infoMemo}
               live={mode === "live"}
             />
+            <button className={`hud-btn ${side === "desk" ? "!bg-white/15 !text-white" : ""}`} onClick={() => setSide(side === "desk" ? null : "desk")}>
+              <Footprints size={14} />
+              РАБОЧИЙ СТОЛ · ПРОГУЛКИ
+            </button>
+            <button className={`hud-btn ${side === "learn" ? "!bg-white/15 !text-white" : ""}`} onClick={() => setSide(side === "learn" ? null : "learn")}>
+              <Brain size={14} />
+              САМООБУЧЕНИЕ
+            </button>
             <button className="hud-btn" onClick={toggleMic}>
               {mic ? <Mic size={14} /> : <MicOff size={14} />}
               СПЕКТР МИКРОФОНА
@@ -143,6 +154,12 @@ export default function App() {
             <LogFeed logs={logs} />
           </div>
         </div>
+
+        {side && (
+          <div className="pointer-events-auto absolute left-24 top-1/2 z-30 hidden -translate-y-1/2 md:block">
+            {side === "desk" ? <DeskPanel /> : <LearningPanel />}
+          </div>
+        )}
 
         {/* ── низ ── */}
         <div className="flex flex-col items-center gap-3">

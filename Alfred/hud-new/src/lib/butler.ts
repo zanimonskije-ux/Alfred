@@ -437,6 +437,9 @@ export function createButler(): AvatarRig {
     sheenRoughness: 0.45,
     clearcoat: 0.12,
     clearcoatRoughness: 0.5,
+    // имитация подповерхностного рассеивания: в тени кожа не «серая пластмасса», а тёплая, с красноватым подтоном
+    emissive: new THREE.Color(0x4a1408),
+    emissiveIntensity: 0.16,
   };
   const M = {
     coat: phys({ color: 0x151a22, roughness: 0.78, bumpMap: fBump, bumpScale: 0.6, sheen: 1, sheenColor: new THREE.Color(0x46536a), sheenRoughness: 0.55 }),
@@ -468,18 +471,39 @@ export function createButler(): AvatarRig {
   };
   const cyl = (rt: number, rb: number, h: number, m: THREE.Material, seg = 28) => new THREE.Mesh(geo(new THREE.CylinderGeometry(rt, rb, h, seg)), m);
 
-  /* ── ноги ── */
+  /* ── ноги: бедро → колено → стопа (суставы нужны для походки) ── */
   const HIP = 0.92;
+  interface Leg {
+    s: number;
+    hip: THREE.Group;
+    knee: THREE.Group;
+    foot: THREE.Group;
+  }
+  const legs: Leg[] = [];
   for (const s of [-1, 1]) {
-    const leg = cyl(0.078, 0.06, 0.9, M.pants);
-    leg.position.set(s * 0.088, 0.47, 0);
-    root.add(leg);
+    const hip = new THREE.Group();
+    hip.position.set(s * 0.088, HIP, 0);
+    root.add(hip);
+    const thigh = cyl(0.078, 0.067, 0.46, M.pants);
+    thigh.position.y = -0.23;
+    hip.add(thigh);
+    const knee = new THREE.Group();
+    knee.position.y = -0.46;
+    hip.add(knee);
+    knee.add(sph(0.067, 1, 1, 1, M.pants, 20, 14));
+    const shin = cyl(0.067, 0.058, 0.46, M.pants);
+    shin.position.y = -0.23;
+    knee.add(shin);
+    const foot = new THREE.Group();
+    foot.position.y = -0.46; // щиколотка
+    knee.add(foot);
     const shoe = sph(0.085, 1, 0.55, 2.05, M.shoe, 36, 24);
-    shoe.position.set(s * 0.088, 0.045, 0.068);
-    root.add(shoe);
+    shoe.position.set(0, 0.045, 0.068);
+    foot.add(shoe);
     const sole = sph(0.086, 1.0, 0.16, 2.08, M.pants, 28, 12);
-    sole.position.set(s * 0.088, 0.008, 0.068);
-    root.add(sole);
+    sole.position.set(0, 0.008, 0.068);
+    foot.add(sole);
+    legs.push({ s, hip, knee, foot });
   }
 
   /* ── верхняя часть ── */
@@ -527,7 +551,8 @@ export function createButler(): AvatarRig {
   pocket.position.set(-0.115, 0.34, 0.143);
   pocket.rotation.set(-0.12, 0.35, 0.1);
   torso.add(pocket);
-  // фалды
+  // фалды (качаются при ходьбе и поклоне)
+  const tails: THREE.Mesh[] = [];
   for (const s of [-1, 1]) {
     const tail = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.078, 0.045, 0.64, 4, 1)), M.coat);
     tail.scale.set(1.0, 1, 0.34);
@@ -535,6 +560,7 @@ export function createButler(): AvatarRig {
     tail.position.set(s * 0.078, -0.29, -0.1);
     tail.rotation.x = -0.07;
     torso.add(tail);
+    tails.push(tail);
   }
   // шея, воротничок
   const neck = new THREE.Mesh(geo(new THREE.CylinderGeometry(0.047, 0.056, 0.14, 32)), M.skinPlain);
@@ -817,6 +843,7 @@ export function createButler(): AvatarRig {
   });
 
   /* ── состояние анимации ── */
+  const tailSp = [new Spring(3.2, 0.5), new Spring(3.2, 0.5)];
   const sp = {
     hyaw: new Spring(2.6, 0.8),
     hpitch: new Spring(2.8, 0.8),
@@ -837,6 +864,8 @@ export function createButler(): AvatarRig {
     breath: new Spring(3, 0.9),
     shoulderLift: new Spring(2.5, 0.9),
     hip: new Spring(1.0, 0.9),
+    turn: new Spring(2.0, 0.85),
+    bounce: new Spring(5, 0.7),
   };
   const st = {
     w: { idle: 1, listening: 0, thinking: 0, speaking: 0, error: 0 } as Record<AlfredStatus, number>,
@@ -859,6 +888,10 @@ export function createButler(): AvatarRig {
     idleSince: 0,
     lastMouse: { x: 0, y: 0 },
     gaze: { x: 0, y: 0 },
+    walkAmt: 0,
+    pace: 1,
+    phase: 0,
+    faceDir: 0,
   };
   const tmpPose: Pose = { th: 0, out: 0, yaw: 0, e: 0 };
 
@@ -898,6 +931,37 @@ export function createButler(): AvatarRig {
       const hip = sp.hip.step(noise(t * 0.18, 3) * 0.012, dt);
       root.position.x = hip * 0.6;
 
+      // ── ходьба по рабочему столу: фаза шага, поворот корпуса в сторону движения, переступание ногами
+      const wk = c.walk;
+      st.walkAmt += ((wk?.moving ? 1 : 0) - st.walkAmt) * (1 - Math.exp(-5 * dt));
+      const wa = st.walkAmt;
+      if (wk?.moving) {
+        st.faceDir = wk.dir;
+        st.pace += (clamp(wk.pace, 0.35, 2.5) - st.pace) * (1 - Math.exp(-4 * dt));
+      }
+      st.phase += dt * TAU * 1.0 * Math.sqrt(st.pace) * wa;
+      // корпус разворачивается в профиль (чуть меньше 90°, так походка лучше читается), в покое — к зрителю
+      root.rotation.y = sp.turn.step(wk?.moving ? st.faceDir * 1.15 : 0, dt);
+      const stride = 0.5 * wa * clamp(0.75 + st.pace * 0.25, 0.8, 1.15);
+      for (let i = 0; i < legs.length; i++) {
+        const L = legs[i];
+        const ph = st.phase + (i ? Math.PI : 0);
+        const fwd = Math.sin(ph); // >0: нога впереди
+        const swing = Math.max(0, Math.cos(ph)); // >0: нога в воздухе, идёт вперёд
+        const hipRot = -fwd * stride;
+        const kneeRot = wa * (0.06 + 0.95 * Math.pow(swing, 1.3)) * (1 - Math.abs(fwd) * 0.35);
+        L.hip.rotation.x = hipRot;
+        L.knee.rotation.x = kneeRot;
+        L.foot.rotation.x = -(hipRot + kneeRot) * 0.85 + wa * Math.max(0, -Math.cos(ph)) * 0.25; // стопа почти параллельна полу, лёгкий перекат
+      }
+      // вертикальное «покачивание» и переступание с ноги на ногу в покое
+      const bob = sp.bounce.step(-0.011 * wa * Math.cos(2 * st.phase), dt);
+      root.position.y = bob;
+      tails.forEach((tl, i) => {
+        const wag = tailSp[i].step(wa * (0.16 + 0.1 * Math.sin(st.phase * 2 + i)) + noise(t * 0.6, 20 + i) * 0.01, dt);
+        tl.rotation.x = -0.07 - wag;
+      });
+
       // ── поклон и кивок
       if (st.bowTarget > 0 && t > st.bowUntil) st.bowTarget = 0;
       const bow = sp.bow.step(st.bowTarget, dt);
@@ -929,7 +993,7 @@ export function createButler(): AvatarRig {
       }
 
       // ── цели головы по состояниям (смешиваются по весам)
-      let tYaw = clamp(gx * 0.5, -0.55, 0.55) * 0.75;
+      let tYaw = clamp(gx * 0.5, -0.55, 0.55) * 0.75 * (1 - wa * 0.65);
       let tPitch = clamp(gy * 0.3, -0.3, 0.3) * 0.75;
       let tRoll = noise(t * 0.4, 1) * 0.015;
       let lean = 0;
@@ -946,7 +1010,7 @@ export function createButler(): AvatarRig {
       tRoll += -0.12 * wl + 0.05 * wt + noise(t * 0.9, 4) * 0.03 * ws;
       tPitch += -0.02 * wl - 0.1 * wt + 0.08 * we;
       tYaw = tYaw * (1 - wt * 0.6) + (-0.3 + noise(t * 0.6, 8) * 0.1) * wt;
-      lean += 0.06 * wl + 0.02 * ws;
+      lean += 0.06 * wl + 0.02 * ws + 0.05 * wa;
       browL += 0.5 * wl + 0.1 * wt + 0.2 * ws - 0.8 * we;
       browR += 0.5 * wl + 0.9 * wt + 0.2 * ws - 0.8 * we;
       smile += 0.15 * ws - 0.35 * we - 0.1 * wt;
@@ -989,7 +1053,8 @@ export function createButler(): AvatarRig {
       const sm = sp.smile.step(smile, dt);
 
       upper.rotation.x = ln + bow + nod * 0.35;
-      upper.rotation.z = sw;
+      upper.rotation.z = sw + Math.sin(st.phase * 2) * 0.012 * wa;
+      upper.rotation.y = Math.sin(st.phase) * 0.1 * wa; // корпус чуть скручивается против шага
       head.rotation.set(hp - bow * 0.55 + nod * 0.7, hy, hr);
 
       // ── глаза: взгляд ведёт голову; поворот глаза = цель − поворот головы
@@ -1096,10 +1161,23 @@ export function createButler(): AvatarRig {
       const driveArm = (arm: Arm, which: "A" | "B") => {
         const p = poseFor(which);
         const a = arm.sp;
-        const th = a.th.step(p.th, dt);
-        const out = a.out.step(p.out, dt);
-        const yaw = a.yaw.step(p.yaw, dt);
-        const e = a.e.step(p.e, dt);
+        let pth = p.th;
+        let pout = p.out;
+        let pyaw = p.yaw;
+        let pe = p.e;
+        if (wa > 0.001) {
+          // при ходьбе руки свободно качаются в противофазе с ногами (рука на стороне ноги — назад, когда нога впереди)
+          const sw2 = Math.sin(st.phase + (arm.s < 0 ? Math.PI : 0));
+          const k = wa * 0.92;
+          pth = lerp(pth, REST.th - sw2 * 0.5, k);
+          pout = lerp(pout, REST.out, k);
+          pyaw = lerp(pyaw, 0, k);
+          pe = lerp(pe, REST.e - 0.18 - Math.max(0, sw2) * 0.55, k);
+        }
+        const th = a.th.step(pth, dt);
+        const out = a.out.step(pout, dt);
+        const yaw = a.yaw.step(pyaw, dt);
+        const e = a.e.step(pe, dt);
         arm.shoulder.position.y = 0.5 + lift;
         arm.shoulder.rotation.set(th, -arm.s * yaw, arm.s * out);
         arm.elbow.rotation.x = e;

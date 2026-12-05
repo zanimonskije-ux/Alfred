@@ -6,6 +6,16 @@ from PIL import Image, ImageGrab
 
 GENERATE_URL = "http://localhost:11434/api/generate"
 
+
+def _text_model():
+    """Модель для перевода берём из настроек Альфреда. Раньше тут был жёстко прошит qwen2.5:7b: на 4 ГБ видеопамяти
+    он вытеснял основную модель из памяти и каждый ответ после взгляда на экран тормозил на десятки секунд."""
+    try:
+        import agent_core
+        return agent_core.load_config()["model"]
+    except Exception:
+        return "qwen2.5:3b"
+
 def get_screenshot_base64():
     try:
         with mss.mss() as sct:
@@ -36,7 +46,8 @@ def run(query):
             "model": "moondream",
             "prompt": "Describe what is shown on this computer screen in 2 short sentences.",
             "images": [img_b64],
-            "stream": False
+            "stream": False,
+            "keep_alive": "10s"  # moondream выгружается сразу — освобождаем видеопамять для основной модели
         }, timeout=120)
         desc_en = res1.json().get("response", "").strip()
         if not desc_en:
@@ -44,7 +55,7 @@ def run(query):
 
         # Шаг 2: Перевод на русский (qwen2.5-coder)
         res2 = requests.post(GENERATE_URL, json={
-            "model": "qwen2.5:7b",
+            "model": _text_model(),
             "prompt": f"Переведи на живой русский язык 1-2 предложениями: {desc_en}",
             "system": "Ты — помощник Альфред. Переводи кратко, без вступлений.",
             "stream": False

@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { STATE_META, type AlfredStatus } from "../lib/states";
 import { getLevel } from "../lib/audio";
-import { clamp, type AvatarRig } from "../lib/avatarCore";
+import { clamp, type AvatarRig, type WalkState } from "../lib/avatarCore";
 import { createButler } from "../lib/butler";
 import { loadModelRig } from "../lib/modelLoader";
 
@@ -28,6 +28,10 @@ interface Props {
   onInfo?: (i: AvatarInfo) => void;
   /** (только overlay) курсор над видимой частью модели — для «сквозных кликов» */
   onHit?: (hit: boolean) => void;
+  /** (только overlay) состояние ходьбы — Electron обновляет объект, сцена читает его каждый кадр */
+  walk?: { current: WalkState };
+  /** мини-режим: камера плавно наезжает на голову и плечи */
+  bust?: boolean;
 }
 
 interface SceneApi {
@@ -50,12 +54,14 @@ const glowTexture = () => {
   return tex;
 };
 
-export default function Avatar3D({ status, flash, overlay = false, model, onInfo, onHit }: Props) {
+export default function Avatar3D({ status, flash, overlay = false, model, onInfo, onHit, walk, bust = false }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<SceneApi | null>(null);
-  const live = useRef({ status, flash, lastFlash: flash });
+  const live = useRef({ status, flash, lastFlash: flash, bust, walk });
   live.current.status = status;
   live.current.flash = flash;
+  live.current.bust = bust;
+  live.current.walk = walk;
   const cb = useRef({ onInfo, onHit });
   cb.current = { onInfo, onHit };
 
@@ -63,7 +69,8 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
   useEffect(() => {
     THREE.ColorManagement.enabled = true;
     const mount = mountRef.current!;
-    const px = Math.min(window.devicePixelRatio || 1, 2);
+    // ноутбучная GTX 1650 Ti: на рабочем столе хватает 1.5× — картинка чёткая, а нагрузка на GPU заметно ниже
+    const px = Math.min(window.devicePixelRatio || 1, overlay ? 1.5 : 2);
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
     renderer.setPixelRatio(px);
     renderer.setClearColor(0x000000, 0);
@@ -91,7 +98,7 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
     const key = new THREE.DirectionalLight(0xfff1e0, 2.6);
     key.position.set(1.6, 2.6, 3.2);
     key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.mapSize.set(overlay ? 1024 : 2048, overlay ? 1024 : 2048);
     key.shadow.camera.left = -1.4;
     key.shadow.camera.right = 1.4;
     key.shadow.camera.top = 2.4;
@@ -203,7 +210,9 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
     deco.add(particles);
 
     // ───── кадрирование
-    const frame = { cy: overlay ? 1.1 : 0.98, half: overlay ? 1.28 : 1.12, halfW: overlay ? 0.62 : 0.85 };
+    const full = { cy: overlay ? 1.1 : 0.98, half: overlay ? 1.28 : 1.12, halfW: overlay ? 0.62 : 0.85 };
+    const bustFrame = { cy: 1.56, half: 0.34, halfW: 0.3 }; // голова и плечи
+    const frame = { ...full };
     const resize = () => {
       const w = mount.clientWidth || 1;
       const h = mount.clientHeight || 1;
@@ -258,11 +267,31 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
     let raf = 0;
     let lastHit = false;
     const pix = new Uint8Array(4);
+    let lastRender = 0;
     const loop = () => {
       raf = requestAnimationFrame(loop);
+      const L = live.current;
+      // На рабочем столе Альфред в покое рисуется 30 раз в секунду, а когда идёт/говорит/думает — 60:
+      // видеокарта остаётся свободной для игр и браузера, а движение не страдает.
+      if (overlay) {
+        const active = L.status !== "idle" || !!L.walk?.current.moving;
+        const now = performance.now();
+        if (now - lastRender < (active ? 14 : 31)) return;
+        lastRender = now;
+      }
       const dt = Math.min(clock.getDelta(), 0.05);
       t += dt;
-      const L = live.current;
+
+      // плавный переход между полным ростом и мини-режимом
+      const ft = L.bust ? bustFrame : full;
+      const dF = Math.abs(ft.cy - frame.cy) + Math.abs(ft.half - frame.half) + Math.abs(ft.halfW - frame.halfW);
+      if (dF > 0.0005) {
+        const k = 1 - Math.exp(-7 * dt);
+        frame.cy += (ft.cy - frame.cy) * k;
+        frame.half += (ft.half - frame.half) * k;
+        frame.halfW += (ft.halfW - frame.halfW) * k;
+        resize();
+      }
 
       if (L.flash !== L.lastFlash) {
         L.lastFlash = L.flash;
@@ -286,7 +315,7 @@ export default function Avatar3D({ status, flash, overlay = false, model, onInfo
         mouth = clamp(lv * 2.2, 0, 1) * (0.5 + 0.5 * Math.abs(Math.sin(t * 10.5 + Math.sin(t * 2.7) * 2)));
       }
 
-      rig?.update({ t, dt, status: L.status, mouth, mouse, color: cur });
+      rig?.update({ t, dt, status: L.status, mouth, mouse, color: cur, walk: L.walk?.current });
 
       if (!overlay) {
         const sp = L.status === "thinking" ? 2.4 : L.status === "error" ? 3 : 1;

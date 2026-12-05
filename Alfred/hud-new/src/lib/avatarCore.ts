@@ -1,6 +1,15 @@
 import type * as THREE from "three";
 import type { AlfredStatus } from "./states";
 
+/** Прогулка по рабочему столу (Electron сообщает, идёт ли окно, куда и каким темпом) */
+export interface WalkState {
+  moving: boolean;
+  /** направление: -1 влево, 1 вправо */
+  dir: -1 | 1;
+  /** темп шага: 1 — обычный, 0.4 — медленный, 2.5 — быстрый */
+  pace: number;
+}
+
 /** Данные, которые сцена передаёт «риг-контроллеру» аватара каждый кадр */
 export interface AvatarCtx {
   t: number;
@@ -12,6 +21,8 @@ export interface AvatarCtx {
   mouse: { x: number; y: number };
   /** цвет текущего состояния */
   color: THREE.Color;
+  /** ходьба (только режим рабочего стола) */
+  walk?: WalkState;
 }
 
 export type AvatarGesture = "bow" | "nod";

@@ -43,7 +43,7 @@ def get_hw_stats():
     except Exception:
         pass
 
-    if time.time() - _lgt > 2.5:
+    if time.time() - _lgt > 5:
         _lgt = time.time()
         try:
             out = subprocess.check_output(
